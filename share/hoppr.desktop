@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=Hoppr
-Comment=One line on what it does
-Exec=hoppr %f
+Comment=Kanban board for GitHub issues that feeds tickets to Claude Code
+Exec=hoppr
 Icon=hoppr
 Terminal=false
-Categories=Utility;
+Categories=Development;
 StartupWMClass=hoppr
