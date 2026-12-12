@@ -5,6 +5,7 @@
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <algorithm>
+#include <memory>
 
 using namespace TicketState;
 
@@ -29,6 +30,13 @@ Backend::Backend(Config *config, GitHub *github, QObject *parent)
     : QObject(parent), m_config(config ? config : new Config), m_github(github ? github : new GitHub("gh", this)) {
     m_config->load();
     connect(m_github, &GitHub::pendingWritesChanged, this, &Backend::statusChanged);
+    // GitHub can't call a laptop, so Hoppr asks. Asking whether anything
+    // changed is free when nothing did, so it asks every minute whether the
+    // window is in front or not, and the board is current when you look.
+    m_poll = new QTimer(this);
+    m_poll->setInterval(60000);
+    connect(m_poll, &QTimer::timeout, this, [this] { sync(); });
+    m_poll->start();
 }
 
 const ProjectConfig *Backend::project() const {
@@ -291,38 +299,100 @@ void Backend::finished() {
         emit projectsChanged();
         emit boardChanged();
         emit synced();
+        if (m_syncAgain) {
+            const bool full = m_fullAgain;
+            m_syncAgain = m_fullAgain = false;
+            sync(full);
+        }
     }
 }
 
 void Backend::refresh() {
-    if (m_loading > 0)
+    sync(true);
+}
+
+void Backend::sync(bool full) {
+    if (m_loading > 0) {
+        m_syncAgain = true;
+        m_fullAgain = m_fullAgain || full;
         return;
-    QSet<QString> seen;
-    for (int p = 0; p < m_config->projects.size(); ++p) {
-        for (const RepoConfig &repo : m_config->projects[p].repos) {
-            started();
-            m_github->fetchIssues(repo.fullName, [this, p, name = repo.fullName](bool ok, const QByteArray &out,
-                                                                                const QString &error) {
-                if (ok)
-                    setTickets(p, name, out);
-                else {
-                    m_error = tr("Couldn't read %1: %2").arg(name, error);
-                    qCWarning(lcBoard).noquote() << m_error;
-                }
-                finished();
-            });
-            if (seen.contains(repo.fullName))
-                continue;
-            seen.insert(repo.fullName);
-            started();
-            m_github->fetchLabels(repo.fullName, [this](bool ok, const QByteArray &out, const QString &) {
-                if (ok)
-                    for (const QJsonValue &v : QJsonDocument::fromJson(out).array())
-                        m_labelColors.insert(v.toObject().value("name").toString(),
-                                             v.toObject().value("color").toString());
-                finished();
-            });
+    }
+    QStringList repos;
+    for (const ProjectConfig &project : std::as_const(m_config->projects))
+        for (const RepoConfig &repo : project.repos)
+            if (!repos.contains(repo.fullName))
+                repos << repo.fullName;
+    if (repos.isEmpty())
+        return;
+    // Counted across the round's checks, for one log line at its end.
+    auto changed = std::make_shared<QStringList>();
+    auto left = std::make_shared<int>(int(repos.size()));
+    for (const QString &repo : std::as_const(repos)) {
+        started();
+        // A full read still checks first: the etag it brings back is the
+        // starting point for the next round's checks.
+        m_github->checkIssues(repo, full ? QString() : m_etags.value(repo),
+                              [this, repo, full, changed, left](int status, const QString &etag) {
+                                  if (status == 200 && !etag.isEmpty())
+                                      m_etags.insert(repo, etag);
+                                  // When the check itself fails, read the repo anyway, so a real
+                                  // problem shows up as the read's own error.
+                                  if (full || status != 304) {
+                                      *changed << repo;
+                                      fetchRepo(repo);
+                                  }
+                                  if (--*left == 0 && !full)
+                                      qCInfo(lcBoard).noquote()
+                                          << "sync:" << (changed->isEmpty() ? "nothing changed" : "changed " + changed->join(", "));
+                                  finished();
+                              });
+    }
+}
+
+void Backend::fetchRepo(const QString &repo) {
+    started();
+    m_github->fetchIssues(repo, [this, repo](bool ok, const QByteArray &out, const QString &error) {
+        if (ok) {
+            for (int p = 0; p < m_config->projects.size(); ++p)
+                for (const RepoConfig &r : m_config->projects[p].repos)
+                    if (r.fullName == repo)
+                        setTickets(p, repo, out);
+            tidyClosed(repo, QJsonDocument::fromJson(out).array());
+        } else {
+            m_error = tr("Couldn't read %1: %2").arg(repo, error);
+            qCWarning(lcBoard).noquote() << m_error;
         }
+        finished();
+    });
+    started();
+    m_github->fetchLabels(repo, [this](bool ok, const QByteArray &out, const QString &) {
+        if (ok)
+            for (const QJsonValue &v : QJsonDocument::fromJson(out).array())
+                m_labelColors.insert(v.toObject().value("name").toString(), v.toObject().value("color").toString());
+        finished();
+    });
+}
+
+// A closed issue is Done Done whatever its labels say, but a column label
+// left on it (a PR merged straight from In Review) reads wrongly on GitHub,
+// so it comes off. Once per ticket: a failure isn't retried every minute.
+void Backend::tidyClosed(const QString &repo, const QJsonArray &issues) {
+    for (const QJsonValue &value : issues) {
+        const QJsonObject issue = value.toObject();
+        if (issue.value("state").toString().compare("closed", Qt::CaseInsensitive) != 0)
+            continue;
+        QStringList stale;
+        for (const QJsonValue &label : issue.value("labels").toArray()) {
+            const QString name = label.toObject().value("name").toString();
+            if (isHopprLabel(name))
+                stale << name;
+        }
+        const QString id = repo + "#" + QString::number(issue.value("number").toInt());
+        if (stale.isEmpty() || m_tidied.contains(id))
+            continue;
+        m_tidied.insert(id);
+        qCInfo(lcBoard).noquote() << "closed, taking off" << stale.join(", ") << "from" << id;
+        m_github->editIssue(repo, issue.value("number").toInt(), {}, stale, QString(), [](bool, const QByteArray &, const QString &) {});
     }
 }
 

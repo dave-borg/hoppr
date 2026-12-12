@@ -21,6 +21,13 @@ public:
     using Done = std::function<void(bool ok, const QByteArray &output, const QString &error)>;
 
     void fetchIssues(const QString &repo, Done done);
+    // Asks GitHub whether any issue in a repo changed since the answer that
+    // carried this etag, without fetching them: the issue most recently
+    // updated, asked for conditionally. GitHub answers 304 when nothing
+    // changed, and that answer is free (it doesn't count against the API
+    // limit). Status is the HTTP status, or -1 when gh couldn't ask.
+    using Checked = std::function<void(int status, const QString &etag)>;
+    void checkIssues(const QString &repo, const QString &etag, Checked done);
     void fetchLabels(const QString &repo, Done done);
     // Whether the login can see a repo, and its name as GitHub spells it.
     void viewRepo(const QString &repo, Done done);
@@ -52,6 +59,9 @@ private:
         QStringList args;
         QByteArray input;
         Done done;
+        // Not logged: a change check runs every minute and mostly says
+        // nothing changed; Backend logs one line for the round instead.
+        bool quiet = false;
     };
     void run(const Job &job);
     void write(const QStringList &args, const QByteArray &input, Done done);

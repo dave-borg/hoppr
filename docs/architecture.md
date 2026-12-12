@@ -26,6 +26,14 @@ ticket's full state.
 - **`src/backend.*`**: the board. Tickets for the current project, grouped by column (Flow) or
   by label (Plan), filtered by repo and label. Moves are shown at once and written to GitHub
   behind the scenes; if GitHub refuses, the board reloads and says why.
+
+  **Staying current.** GitHub can't call a laptop (a webhook needs a public address), so Hoppr
+  asks, every minute, focused or not. Each repo gets one conditional request for its most
+  recently updated issue, sent with the etag of the last answer. When nothing changed GitHub
+  answers 304, which is free: it doesn't count against the API limit. Only a repo that did
+  change is read again in full. An event from a runner triggers the same check at once. `R`
+  reads everything. A closed issue still wearing a `hoppr:` column label (a PR merged from
+  In Review) has the label taken off.
 - **`src/remote.*`**: runs scripts on a machine over ssh, sharing one connection per machine;
   answers ssh's passphrase prompt from the keyring (`src/keyring.*`).
 - **`src/runners.*`**: the machines, and the check that says whether each can run tickets.

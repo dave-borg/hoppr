@@ -34,7 +34,8 @@ void GitHub::run(const Job &job) {
                             + (job.input.isEmpty() ? QString() : QString(" (%1 bytes on stdin)").arg(job.input.size()));
     QElapsedTimer timer;
     timer.start();
-    qCInfo(lcGitHub).noquote() << "run:" << command;
+    if (!job.quiet)
+        qCInfo(lcGitHub).noquote() << "run:" << command;
     connect(process, &QProcess::errorOccurred, this, [process, locker, done = job.done, program = m_program,
                                                       command](QProcess::ProcessError error) {
         if (error != QProcess::FailedToStart)
@@ -43,11 +44,14 @@ void GitHub::run(const Job &job) {
         process->deleteLater();
         done(false, {}, tr("The GitHub CLI (%1) isn't installed. Install github-cli and run gh auth login.").arg(program));
     });
-    connect(process, &QProcess::finished, this, [process, locker, done = job.done, command, timer](
+    connect(process, &QProcess::finished, this, [process, locker, done = job.done, command, timer, quiet = job.quiet](
                                                     int code, QProcess::ExitStatus status) {
         process->deleteLater();
         const QByteArray output = process->readAllStandardOutput();
-        if (status != QProcess::NormalExit || code != 0) {
+        if (quiet) {
+            done(status == QProcess::NormalExit && code == 0, output,
+                 QString::fromUtf8(process->readAllStandardError()).trimmed());
+        } else if (status != QProcess::NormalExit || code != 0) {
             QString error = QString::fromUtf8(process->readAllStandardError()).trimmed();
             if (error.isEmpty())
                 error = tr("gh stopped with code %1").arg(code);
@@ -95,6 +99,33 @@ void GitHub::fetchIssues(const QString &repo, Done done) {
           "number,title,state,labels,body,url,updatedAt,closedAt"},
          {},
          std::move(done)});
+}
+
+void GitHub::checkIssues(const QString &repo, const QString &etag, Checked done) {
+    QStringList args{"api", "--include"};
+    if (!etag.isEmpty())
+        args << "--header" << "If-None-Match: " + etag;
+    args << QString("repos/%1/issues?state=all&sort=updated&direction=desc&per_page=1").arg(repo);
+    Job job{args, {}, [done = std::move(done)](bool, const QByteArray &output, const QString &error) {
+                // gh exits 1 on a 304, so the answer is read from the
+                // status line it prints with --include, not its exit code.
+                int status = -1;
+                QString tag;
+                for (const QByteArray &raw : output.split('\n')) {
+                    const QString line = QString::fromUtf8(raw).trimmed();
+                    if (line.isEmpty())
+                        break; // the end of the headers
+                    if (status < 0 && line.startsWith("HTTP/"))
+                        status = line.section(' ', 1, 1).toInt();
+                    else if (line.startsWith("etag:", Qt::CaseInsensitive))
+                        tag = line.mid(5).trimmed();
+                }
+                if (status < 0)
+                    qCWarning(lcGitHub).noquote() << "change check failed:" << (error.isEmpty() ? "no answer" : error);
+                done(status, tag);
+            }};
+    job.quiet = true;
+    run(job);
 }
 
 void GitHub::viewRepo(const QString &repo, Done done) {

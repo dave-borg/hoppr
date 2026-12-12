@@ -61,7 +61,7 @@ Dispatcher::Dispatcher(Config *config, Backend *backend, GitHub *github, Remote 
     connect(&m_tick, &QTimer::timeout, this, &Dispatcher::tick);
     m_refresh.setSingleShot(true);
     m_refresh.setInterval(1000);
-    connect(&m_refresh, &QTimer::timeout, m_backend, &Backend::refresh);
+    connect(&m_refresh, &QTimer::timeout, m_backend, [this] { m_backend->sync(); });
     connect(m_backend, &Backend::synced, this, &Dispatcher::schedule);
     connect(m_backend, &Backend::queueChanged, this, &Dispatcher::schedule);
     connect(m_backend, &Backend::projectsChanged, this, &Dispatcher::changed);

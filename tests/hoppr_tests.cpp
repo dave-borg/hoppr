@@ -190,6 +190,9 @@ struct FakeGitHub {
                                   "               elif [ -f \"$dir/body-$3\" ]; then python3 -c 'import json,sys; print(json.dumps({\"body\": open(sys.argv[1]).read()}))' \"$dir/body-$3\"; \n"
                                   "               else python3 -c 'import json,sys; print(json.dumps({\"body\": next(i[\"body\"] for i in json.load(open(sys.argv[1])) if i[\"number\"] == int(sys.argv[2]))}))' \"$dir/${5//\\//_}.json\" \"$3\"; fi ;;\n"
                                   "  'issue comment') cat >> \"$dir/comments-$3\" ;;\n"
+                                  "  'api --include') tag=$(cat \"$dir/etag\" 2>/dev/null || echo e1)\n"
+                                  "               if [[ \"$*\" == *\"If-None-Match: $tag \"* ]]; then echo 'HTTP/2.0 304 Not Modified'; exit 1; fi\n"
+                                  "               printf 'HTTP/2.0 200 OK\\nEtag: %s\\n\\n[]\\n' \"$tag\" ;;\n"
                                   "  'label list') echo '[{\"name\":\"v1\",\"color\":\"e0af68\"}]' ;;\n"
                                   "  'issue edit') if [[ \"$*\" == *'--body-file -'* ]]; then cat > \"$dir/body-$3\"; fi ;;\n"
                                   "esac\n";
@@ -549,6 +552,49 @@ private slots:
         QVERIFY(saved.load());
         QCOMPARE(saved.projects[0].runner, QString("mini-01"));
         QTRY_VERIFY(!backend.loading());
+    }
+
+    void syncReadsOnlyWhatChanged() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
+        QTRY_VERIFY(!backend.loading());
+        const auto reads = [&] { return gh.calls().filter("issue list").size(); };
+        const qsizetype before = reads();
+
+        // Nothing changed on GitHub: the check answers 304 and nothing is read.
+        QSignalSpy synced(&backend, &Backend::synced);
+        backend.sync();
+        QVERIFY(synced.wait(5000));
+        QCOMPARE(reads(), before);
+        QVERIFY(gh.calls().last().contains("If-None-Match: e1"));
+
+        // The PR was merged: the issue closed, still labelled In Review. The
+        // next check sees it, the repo is read again, the ticket is Done
+        // Done, and the stale label comes off.
+        QJsonArray issues = sampleIssues();
+        issues.append(issue(6, "Merged", {"hoppr:in-review"}, {}, true));
+        gh.issues("acme/api", issues);
+        QVERIFY(write(gh.path("etag"), "e2"));
+        backend.sync();
+        QVERIFY(synced.wait(5000));
+        QCOMPARE(reads(), before + 1);
+        QCOMPARE(backend.ticket("acme/api#6").value("column").toString(), QString("done"));
+        QTRY_VERIFY(gh.calls().contains("issue edit 6 --repo acme/api --remove-label hoppr:in-review"));
+
+        // A sync asked for while one runs isn't dropped: it runs after, and
+        // finds the full read already brought the board up to date.
+        const auto checks = [&] { return gh.calls().filter("api --include").size(); };
+        const qsizetype checked = checks();
+        backend.refresh();
+        backend.sync();
+        QTRY_COMPARE(checks(), checked + 2);
+        QTRY_VERIFY(!backend.loading());
+        QCOMPARE(reads(), before + 2);
     }
 
     void stateWritesKeepWhatOthersWrote() {

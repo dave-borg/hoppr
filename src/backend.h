@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QObject>
 #include <QSet>
+#include <QTimer>
 #include <QVariantList>
 #include <functional>
 
@@ -80,7 +81,11 @@ public:
     static QString repoName(const QString &text);
 
     // Reads every project's issues and labels from GitHub.
+    // Reads every repo again in full: the R key, and after a failed write.
     Q_INVOKABLE void refresh();
+    // Asks each repo whether anything changed, and reads only those that did.
+    // Cheap enough to run every minute, focused or not.
+    void sync(bool full = false);
     // "owner/name" per line, optionally followed by the tag to show. Answers
     // a problem with what was typed at once; otherwise checks each repo with
     // GitHub, then emits projectAdded or projectProblem.
@@ -176,4 +181,16 @@ private:
     bool m_checkingRepos = false;
     QString m_error;
     QDateTime m_lastSynced;
+    // GitHub's etag for each repo's most recently updated issue, from the
+    // last change check.
+    QHash<QString, QString> m_etags;
+    QTimer *m_poll = nullptr;
+    // A sync asked for while one was running runs straight after it, so an
+    // update from a runner is never dropped.
+    bool m_syncAgain = false;
+    bool m_fullAgain = false;
+    // Closed tickets whose column label Hoppr has already taken off.
+    QSet<QString> m_tidied;
+    void fetchRepo(const QString &repo);
+    void tidyClosed(const QString &repo, const QJsonArray &issues);
 };

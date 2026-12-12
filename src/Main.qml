@@ -105,15 +105,6 @@ ApplicationWindow {
         }
     }
 
-    // GitHub has no way to tell Hoppr a ticket changed, so it reads again
-    // every minute, but only while the window is in front.
-    Timer {
-        interval: 60000
-        repeat: true
-        running: win.hasProjects && win.active
-        onTriggered: backend.refresh()
-    }
-
     Item {
         anchors.fill: parent
         LayoutMirroring.enabled: win.rightToLeft
