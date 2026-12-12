@@ -493,14 +493,14 @@ private slots:
         };
         auto mac = byKey(Runners::readChecks(
             "os|ok|Darwin arm64 15.2\nxcode|warn|selected\ncocoapods|warn|missing\nstudio|warn|missing\n"
-            "androidsdk|warn|cmdline-tools\njdk|ok|17.0.12 (Android Studio's)\n"));
+            "androidsdk|warn|cmdline-tools\njdk|ok|17.0.12, from Android Studio\n"));
         QCOMPARE(mac["xcode"].value("state").toString(), QString("warn"));
         QCOMPARE(mac["xcode"].value("fix").toString(), QString("sudo xcode-select -s /Applications/Xcode.app"));
         QCOMPARE(mac["cocoapods"].value("fix").toString(), QString("brew install cocoapods"));
         QCOMPARE(mac["studio"].value("fix").toString(), QString("brew install --cask android-studio"));
         QVERIFY(mac["androidsdk"].value("detail").toString().contains("command-line tools"));
         QVERIFY(mac["androidsdk"].value("fix").toString().isEmpty());
-        QCOMPARE(mac["jdk"].value("detail").toString(), QString("version 17.0.12 (Android Studio's)"));
+        QCOMPARE(mac["jdk"].value("detail").toString(), QString("version 17.0.12, from Android Studio"));
         QVERIFY(!mac.contains("simulator"));
 
         auto setup = byKey(Runners::readChecks("os|ok|Darwin arm64\nxcode|warn|setup\n"));
@@ -514,14 +514,14 @@ private slots:
         QCOMPARE(ready["xcode"].value("detail").toString(), QString("version 16.2"));
         QCOMPARE(ready["simulator"].value("detail").toString(), QString("iOS 18.2"));
 
-        auto linux = byKey(Runners::readChecks(
+        auto onLinux = byKey(Runners::readChecks(
             "os|ok|Linux x86_64\nstudio|warn|missing\nandroidsdk|ok|/home/dev/Android/Sdk\njdk|warn|missing\n"));
-        QCOMPARE(linux["studio"].value("fix").toString(), QString("sudo snap install android-studio --classic"));
-        QCOMPARE(linux["androidsdk"].value("detail").toString(), QString("/home/dev/Android/Sdk"));
-        QCOMPARE(linux["jdk"].value("fix").toString(), QString("sudo apt install openjdk-17-jdk"));
+        QCOMPARE(onLinux["studio"].value("fix").toString(), QString("sudo snap install android-studio --classic"));
+        QCOMPARE(onLinux["androidsdk"].value("detail").toString(), QString("/home/dev/Android/Sdk"));
+        QCOMPARE(onLinux["jdk"].value("fix").toString(), QString("sudo apt install openjdk-17-jdk"));
 
         const QString script = Runners::checkScript(MachineConfig());
-        for (const QString &key : {"xcode", "simulator", "cocoapods", "studio", "androidsdk", "jdk"}) {
+        for (const QString &key : QStringList{"xcode", "simulator", "cocoapods", "studio", "androidsdk", "jdk"}) {
             QVERIFY2(script.contains("say " + key + " "), qPrintable(key));
             QVERIFY2(!script.contains("say " + key + " fail"), qPrintable(key));
         }

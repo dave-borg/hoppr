@@ -247,7 +247,7 @@ else
 fi
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then say python ok "$(python3 -V 2>&1 | awk '{print $2}')"; else say python fail missing; fi
 if command -v tmux >/dev/null 2>&1; then say tmux ok "$(tmux -V | awk '{print $2}')"; else say tmux fail missing; fi
-# Mobile development: warn only, since most projects don't build iOS or Android apps.
+# Mobile development: warn only, since most projects do not build iOS or Android apps.
 if [ "$os" = Darwin ]; then
   xc=""
   dev=$(xcode-select -p 2>/dev/null)
@@ -280,8 +280,10 @@ if [ -x "$sdk/platform-tools/adb" ]; then
 else
   say androidsdk warn missing
 fi
-if java -version >/dev/null 2>&1; then say jdk ok "$(java -version 2>&1 | head -1 | awk -F'"' '{print $2}')"
-elif [ -x "$jbr" ]; then say jdk ok "$("$jbr" -version 2>&1 | head -1 | awk -F'"' '{print $2}') (Android Studio's)"
+# The version is the third word of java -version, once the double quotes around it (octal
+# 042) are gone. Nothing in this script may hold a lone quote: the catalog test reads it.
+if java -version >/dev/null 2>&1; then say jdk ok "$(java -version 2>&1 | head -1 | tr -d '\042' | awk '{print $3}')"
+elif [ -x "$jbr" ]; then say jdk ok "$("$jbr" -version 2>&1 | head -1 | tr -d '\042' | awk '{print $3}'), from Android Studio"
 else say jdk warn missing; fi
 if mkdir -p "$ws" 2>/dev/null && [ -w "$ws" ]; then
   free=$(df -Pk "$ws" | awk 'NR==2 {print $4}')
