@@ -1,6 +1,551 @@
 #include "backend.h"
 
-void Backend::primaryAction() {
-    ++m_count;
-    emit countChanged();
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QRegularExpression>
+#include <algorithm>
+
+using namespace TicketState;
+
+namespace {
+// Done Done shows what finished lately; older closed issues still count
+// towards a plan's progress.
+constexpr int doneDays = 14;
+
+double rankOf(const Ticket &ticket) {
+    // A ticket queued by hand on GitHub has no rank yet: it goes after the
+    // ranked ones, oldest first.
+    const QJsonValue rank = ticket.state.value("rank");
+    return rank.isDouble() ? rank.toDouble() : 1e9 + ticket.number;
+}
+
+bool recentlyDone(const Ticket &ticket) {
+    return ticket.closedAt.isValid() && ticket.closedAt.daysTo(QDateTime::currentDateTimeUtc()) <= doneDays;
+}
+}
+
+Backend::Backend(Config *config, GitHub *github, QObject *parent)
+    : QObject(parent), m_config(config ? config : new Config), m_github(github ? github : new GitHub("gh", this)) {
+    m_config->load();
+    connect(m_github, &GitHub::pendingWritesChanged, this, &Backend::statusChanged);
+}
+
+const ProjectConfig *Backend::project() const {
+    return m_current >= 0 && m_current < m_config->projects.size() ? &m_config->projects[m_current] : nullptr;
+}
+
+ProjectConfig *Backend::project() {
+    return m_current >= 0 && m_current < m_config->projects.size() ? &m_config->projects[m_current] : nullptr;
+}
+
+QVariantList Backend::projects() const {
+    QVariantList list;
+    for (int p = 0; p < m_config->projects.size(); ++p) {
+        const QList<const Ticket *> blocked = inColumn(p, Blocked);
+        const QList<const Ticket *> queued = inColumn(p, InProgress);
+        list.append(QVariantMap{{"name", m_config->projects[p].name},
+                                {"blocked", int(blocked.size())},
+                                {"queued", int(queued.size())}});
+    }
+    return list;
+}
+
+void Backend::setCurrentProject(int index) {
+    if (index == m_current || index < 0 || index >= m_config->projects.size())
+        return;
+    m_current = index;
+    m_labelFilter.clear();
+    emit currentProjectChanged();
+    emit boardChanged();
+}
+
+void Backend::setView(const QString &view) {
+    if (view == m_view || (view != "flow" && view != "plan"))
+        return;
+    m_view = view;
+    emit viewChanged();
+}
+
+QString Backend::tagOf(const QString &repo) const {
+    if (const ProjectConfig *p = project())
+        for (const RepoConfig &r : p->repos)
+            if (r.fullName == repo)
+                return r.tag;
+    return repo.section('/', -1);
+}
+
+int Backend::repoIndex(const QString &repo) const {
+    if (const ProjectConfig *p = project())
+        for (int i = 0; i < p->repos.size(); ++i)
+            if (p->repos[i].fullName == repo)
+                return i;
+    return 0;
+}
+
+QVariantList Backend::repos() const {
+    QVariantList list;
+    const ProjectConfig *p = project();
+    if (!p)
+        return list;
+    for (int i = 0; i < p->repos.size(); ++i) {
+        const RepoConfig &repo = p->repos[i];
+        int open = 0;
+        for (const Ticket &t : m_tickets.value(m_current))
+            if (t.repo == repo.fullName && !t.closed)
+                ++open;
+        list.append(QVariantMap{{"repo", repo.fullName},
+                                {"tag", repo.tag},
+                                {"index", i},
+                                {"open", open},
+                                {"shown", !m_hiddenRepos.value(m_current).contains(repo.fullName)}});
+    }
+    return list;
+}
+
+QVariantList Backend::labels() const {
+    QStringList names;
+    for (const Ticket &t : m_tickets.value(m_current))
+        for (const QString &label : t.labels)
+            if (!names.contains(label))
+                names << label;
+    names.sort(Qt::CaseInsensitive);
+    QVariantList list;
+    for (const QString &name : names)
+        list.append(QVariantMap{{"name", name}, {"color", "#" + m_labelColors.value(name, "8a93bd")}});
+    return list;
+}
+
+void Backend::setLabelFilter(const QString &label) {
+    if (label == m_labelFilter)
+        return;
+    m_labelFilter = label;
+    emit boardChanged();
+}
+
+void Backend::toggleRepo(const QString &repo) {
+    QSet<QString> &hidden = m_hiddenRepos[m_current];
+    if (!hidden.remove(repo))
+        hidden.insert(repo);
+    emit boardChanged();
+}
+
+bool Backend::shown(const Ticket &ticket) const {
+    if (m_hiddenRepos.value(m_current).contains(ticket.repo))
+        return false;
+    return m_labelFilter.isEmpty() || ticket.labels.contains(m_labelFilter);
+}
+
+QList<const Ticket *> Backend::inColumn(int project, Column column) const {
+    QList<const Ticket *> list;
+    const QList<Ticket> &all = m_tickets[project];
+    for (const Ticket &t : all)
+        if (t.column == column && (column != Done || recentlyDone(t)))
+            list << &t;
+    std::stable_sort(list.begin(), list.end(), [column](const Ticket *a, const Ticket *b) {
+        if (column == InProgress)
+            return rankOf(*a) < rankOf(*b);
+        if (column == Done)
+            return a->closedAt > b->closedAt;
+        return a->updatedAt > b->updatedAt;
+    });
+    return list;
+}
+
+QVariantMap Backend::toVariant(const Ticket &t, int queuePosition) const {
+    QVariantList labels;
+    for (const QString &label : t.labels)
+        labels.append(QVariantMap{{"name", label}, {"color", "#" + m_labelColors.value(label, "8a93bd")}});
+    return {{"id", t.id},
+            {"repo", t.repo},
+            {"tag", tagOf(t.repo)},
+            {"repoIndex", repoIndex(t.repo)},
+            {"number", t.number},
+            {"title", t.title},
+            {"url", t.url},
+            {"labels", labels},
+            {"column", keyFor(t.column)},
+            {"queuePosition", queuePosition},
+            {"question", t.state.value("question").toString()},
+            {"step", t.state.value("step").toString()},
+            {"checksDone", t.state.value("checksDone").toInt()},
+            {"checksTotal", t.state.value("checksTotal").toInt()}};
+}
+
+QVariantList Backend::columns() const {
+    QVariantList list;
+    for (int c = 0; c < ColumnCount; ++c) {
+        QVariantList tickets;
+        int position = 0;
+        for (const Ticket *t : inColumn(m_current, Column(c))) {
+            // The queue number counts every queued ticket, shown or not, so
+            // a filter never makes the third ticket look like the first.
+            ++position;
+            if (shown(*t))
+                tickets.append(toVariant(*t, c == InProgress ? position : 0));
+        }
+        list.append(QVariantMap{{"key", keyFor(Column(c))}, {"tickets", tickets}});
+    }
+    return list;
+}
+
+QStringList Backend::labelSets() const {
+    QStringList names;
+    if (const ProjectConfig *p = project())
+        for (const LabelSet &set : p->labelSets)
+            names << set.name;
+    return names;
+}
+
+int Backend::currentLabelSet() const {
+    const ProjectConfig *p = project();
+    if (!p || p->labelSets.isEmpty())
+        return -1;
+    return qBound(0, m_labelSet.value(m_current), int(p->labelSets.size()) - 1);
+}
+
+void Backend::setCurrentLabelSet(int index) {
+    if (index == currentLabelSet())
+        return;
+    m_labelSet[m_current] = index;
+    emit boardChanged();
+}
+
+QVariantList Backend::planColumns() const {
+    QVariantList list;
+    const ProjectConfig *p = project();
+    const int set = currentLabelSet();
+    const QStringList columnLabels = set >= 0 ? p->labelSets[set].labels : QStringList();
+
+    auto build = [&](const QString &label) {
+        QVariantList tickets;
+        int total = 0, done = 0;
+        for (const Ticket &t : m_tickets.value(m_current)) {
+            const bool belongs = label.isEmpty()
+                                     ? std::none_of(columnLabels.begin(), columnLabels.end(),
+                                                    [&](const QString &l) { return t.labels.contains(l); })
+                                     : t.labels.contains(label);
+            if (!belongs || m_hiddenRepos.value(m_current).contains(t.repo))
+                continue;
+            ++total;
+            if (t.closed)
+                ++done;
+            // An old closed ticket counts towards the plan but isn't shown,
+            // and the not-planned column shows only open work.
+            if (t.closed && (label.isEmpty() || !recentlyDone(t)))
+                continue;
+            tickets.append(toVariant(t, 0));
+        }
+        // Open work first, furthest along first, so a release reads as a
+        // progress list.
+        std::stable_sort(tickets.begin(), tickets.end(), [](const QVariant &a, const QVariant &b) {
+            const int ca = columnFromKey(a.toMap().value("column").toString());
+            const int cb = columnFromKey(b.toMap().value("column").toString());
+            const int wa = ca == Done ? -1 : ca, wb = cb == Done ? -1 : cb;
+            return wa > wb;
+        });
+        return QVariantMap{{"label", label},
+                           {"color", label.isEmpty() ? QString() : "#" + m_labelColors.value(label, "8a93bd")},
+                           {"tickets", tickets},
+                           {"total", total},
+                           {"done", done}};
+    };
+
+    list.append(build(QString()));
+    for (const QString &label : columnLabels)
+        list.append(build(label));
+    return list;
+}
+
+Ticket *Backend::find(const QString &id) {
+    for (auto it = m_tickets.begin(); it != m_tickets.end(); ++it)
+        for (Ticket &t : it.value())
+            if (t.id == id)
+                return &t;
+    return nullptr;
+}
+
+QString Backend::ticketUrl(const QString &id) const {
+    for (const QList<Ticket> &list : m_tickets)
+        for (const Ticket &t : list)
+            if (t.id == id)
+                return t.url;
+    return {};
+}
+
+void Backend::started() {
+    if (m_loading++ == 0)
+        emit statusChanged();
+}
+
+void Backend::finished() {
+    if (--m_loading == 0) {
+        m_lastSynced = QDateTime::currentDateTimeUtc();
+        emit statusChanged();
+        emit projectsChanged();
+        emit boardChanged();
+    }
+}
+
+void Backend::refresh() {
+    if (m_loading > 0)
+        return;
+    QSet<QString> seen;
+    for (int p = 0; p < m_config->projects.size(); ++p) {
+        for (const RepoConfig &repo : m_config->projects[p].repos) {
+            started();
+            m_github->fetchIssues(repo.fullName, [this, p, name = repo.fullName](bool ok, const QByteArray &out,
+                                                                                const QString &error) {
+                if (ok)
+                    setTickets(p, name, out);
+                else
+                    m_error = tr("Couldn't read %1: %2").arg(name, error);
+                finished();
+            });
+            if (seen.contains(repo.fullName))
+                continue;
+            seen.insert(repo.fullName);
+            started();
+            m_github->fetchLabels(repo.fullName, [this](bool ok, const QByteArray &out, const QString &) {
+                if (ok)
+                    for (const QJsonValue &v : QJsonDocument::fromJson(out).array())
+                        m_labelColors.insert(v.toObject().value("name").toString(),
+                                             v.toObject().value("color").toString());
+                finished();
+            });
+        }
+    }
+}
+
+void Backend::setTickets(int project, const QString &repo, const QByteArray &json) {
+    QList<Ticket> &list = m_tickets[project];
+    list.removeIf([&](const Ticket &t) { return t.repo == repo; });
+    for (const QJsonValue &value : QJsonDocument::fromJson(json).array()) {
+        const QJsonObject issue = value.toObject();
+        Ticket t;
+        t.repo = repo;
+        t.number = issue.value("number").toInt();
+        t.id = repo + "#" + QString::number(t.number);
+        t.title = issue.value("title").toString();
+        t.body = issue.value("body").toString();
+        t.url = issue.value("url").toString();
+        t.closed = issue.value("state").toString().compare("closed", Qt::CaseInsensitive) == 0;
+        t.updatedAt = QDateTime::fromString(issue.value("updatedAt").toString(), Qt::ISODate);
+        t.closedAt = QDateTime::fromString(issue.value("closedAt").toString(), Qt::ISODate);
+        QStringList all;
+        for (const QJsonValue &label : issue.value("labels").toArray())
+            all << label.toObject().value("name").toString();
+        t.column = columnOf(all, t.closed);
+        for (const QString &label : all)
+            if (!isHopprLabel(label))
+                t.labels << label;
+        t.state = readState(t.body);
+        // Closed long ago and never planned: not Hoppr's business.
+        if (t.closed && !recentlyDone(t) && t.labels.isEmpty())
+            continue;
+        list.append(t);
+    }
+}
+
+void Backend::fail(const QString &message) {
+    m_error = message;
+    emit statusChanged();
+    refresh();
+}
+
+void Backend::dismissError() {
+    m_error.clear();
+    emit statusChanged();
+}
+
+void Backend::ensureColumnLabels(const QString &repo) {
+    if (m_labelledRepos.contains(repo))
+        return;
+    m_labelledRepos.insert(repo);
+    const QList<QPair<Column, QString>> colors{
+        {Ready, "7aa2f7"}, {InProgress, "9ece6a"}, {Blocked, "f7768e"}, {InReview, "bb9af7"}};
+    for (const auto &[column, color] : colors)
+        m_github->createLabel(repo, labelFor(column), color, tr("Hoppr board column"),
+                              [this, repo](bool ok, const QByteArray &, const QString &error) {
+                                  if (!ok) {
+                                      m_labelledRepos.remove(repo);
+                                      fail(tr("Couldn't create Hoppr's labels in %1: %2").arg(repo, error));
+                                  }
+                              });
+}
+
+void Backend::moveTicket(const QString &id, const QString &columnKey, const QString &beforeId) {
+    Ticket *t = find(id);
+    if (!t)
+        return;
+    const Column from = t->column;
+    const Column to = columnFromKey(columnKey);
+    if (from == to && to != InProgress)
+        return;
+
+    QString body;  // null: the body stays as it is
+    if (to == InProgress) {
+        QList<const Ticket *> queue = inColumn(m_current, InProgress);
+        queue.removeIf([&](const Ticket *q) { return q->id == id; });
+        qsizetype at = queue.size();
+        for (qsizetype i = 0; i < queue.size(); ++i)
+            if (queue[i]->id == beforeId)
+                at = i;
+        const bool hasBefore = at > 0, hasAfter = at < queue.size();
+        const double rank = rankBetween(hasBefore ? rankOf(*queue[at - 1]) : 0, hasAfter ? rankOf(*queue[at]) : 0,
+                                        hasBefore, hasAfter);
+        t->state.insert("rank", rank);
+        body = withState(t->body, t->state);
+        t->body = body;
+    }
+
+    const QString repo = t->repo;
+    const int number = t->number;
+    QStringList add, remove;
+    if (!labelFor(to).isEmpty() && from != to)
+        add << labelFor(to);
+    if (!labelFor(from).isEmpty() && from != to)
+        remove << labelFor(from);
+
+    t->column = to;
+    t->closed = to == Done;
+    t->updatedAt = QDateTime::currentDateTimeUtc();
+    if (to == Done)
+        t->closedAt = t->updatedAt;
+    emit boardChanged();
+    emit projectsChanged();
+
+    auto check = [this](bool ok, const QByteArray &, const QString &error) {
+        if (!ok)
+            fail(tr("GitHub didn't take the move: %1").arg(error));
+    };
+    if (!add.isEmpty())
+        ensureColumnLabels(repo);
+    m_github->editIssue(repo, number, add, remove, body, check);
+    if ((to == Done) != (from == Done))
+        m_github->setClosed(repo, number, to == Done, check);
+}
+
+void Backend::planMove(const QString &id, const QString &fromLabel, const QString &toLabel) {
+    Ticket *t = find(id);
+    if (!t || fromLabel == toLabel)
+        return;
+    QStringList add, remove;
+    if (!fromLabel.isEmpty() && t->labels.contains(fromLabel)) {
+        remove << fromLabel;
+        t->labels.removeAll(fromLabel);
+    }
+    if (!toLabel.isEmpty() && !t->labels.contains(toLabel)) {
+        add << toLabel;
+        t->labels << toLabel;
+    }
+    if (add.isEmpty() && remove.isEmpty())
+        return;
+    emit boardChanged();
+    m_github->editIssue(t->repo, t->number, add, remove, QString(),
+                        [this](bool ok, const QByteArray &, const QString &error) {
+                            if (!ok)
+                                fail(tr("GitHub didn't take the label: %1").arg(error));
+                        });
+}
+
+QString Backend::addPlanColumn(const QString &label) {
+    ProjectConfig *p = project();
+    const QString name = label.trimmed();
+    if (!p)
+        return tr("Add a project first.");
+    if (name.isEmpty())
+        return tr("Type a label.");
+    if (isHopprLabel(name))
+        return tr("Labels starting with hoppr: are Hoppr's own.");
+    if (p->labelSets.isEmpty())
+        p->labelSets.append({tr("Plan"), {}});
+    LabelSet &set = p->labelSets[currentLabelSet()];
+    if (set.labels.contains(name))
+        return tr("%1 is already a column.").arg(name);
+    set.labels << name;
+    saveConfig();
+    // The label has to exist in every repo before a card can be dragged under
+    // it. --force leaves one that does as it is, colour included.
+    const QString color = m_labelColors.value(name, "e0af68");
+    m_labelColors.insert(name, color);
+    for (const RepoConfig &repo : p->repos)
+        m_github->createLabel(repo.fullName, name, color, QString(),
+                              [this](bool ok, const QByteArray &, const QString &error) {
+                                  if (!ok)
+                                      fail(tr("Couldn't create the label: %1").arg(error));
+                              });
+    emit boardChanged();
+    return {};
+}
+
+void Backend::removePlanColumn(const QString &label) {
+    ProjectConfig *p = project();
+    const int set = currentLabelSet();
+    if (!p || set < 0)
+        return;
+    // The label stays on GitHub and on its issues: this only stops planning
+    // with it.
+    p->labelSets[set].labels.removeAll(label);
+    saveConfig();
+    emit boardChanged();
+}
+
+QString Backend::addProject(const QString &name, const QString &repoLines) {
+    const QString title = name.trimmed();
+    if (title.isEmpty())
+        return tr("Give the project a name.");
+    for (const ProjectConfig &p : m_config->projects)
+        if (p.name.compare(title, Qt::CaseInsensitive) == 0)
+            return tr("There is already a project called %1.").arg(title);
+    ProjectConfig project;
+    project.name = title;
+    for (QString line : repoLines.split('\n')) {
+        line = line.trimmed();
+        if (line.isEmpty())
+            continue;
+        // Accept a pasted GitHub address as well as owner/name.
+        line.remove(QRegularExpression("^https?://github\\.com/"));
+        if (line.endsWith(".git"))
+            line.chop(4);
+        const QStringList parts = line.split(QRegularExpression("\\s+"));
+        const QString full = parts.value(0);
+        if (full.count('/') != 1 || full.startsWith('/') || full.endsWith('/'))
+            return tr("%1 isn't a repo. Write it as owner/name.").arg(full);
+        project.repos.append({full, parts.size() > 1 ? parts[1] : Config::defaultTag(title, full)});
+    }
+    if (project.repos.isEmpty())
+        return tr("Add at least one repo.");
+    m_config->projects.append(project);
+    saveConfig();
+    m_current = m_config->projects.size() - 1;
+    emit projectsChanged();
+    emit currentProjectChanged();
+    emit boardChanged();
+    refresh();
+    return {};
+}
+
+void Backend::removeProject(int index) {
+    if (index < 0 || index >= m_config->projects.size())
+        return;
+    m_config->projects.removeAt(index);
+    // Tickets are kept by project position, so read them again rather than
+    // shuffle them.
+    m_tickets.clear();
+    m_hiddenRepos.clear();
+    m_labelSet.clear();
+    m_current = qMax(0, qMin(m_current, int(m_config->projects.size()) - 1));
+    saveConfig();
+    emit projectsChanged();
+    emit currentProjectChanged();
+    emit boardChanged();
+    refresh();
+}
+
+void Backend::saveConfig() {
+    QString error;
+    if (!m_config->save(&error)) {
+        m_error = tr("Couldn't save settings: %1").arg(error);
+        emit statusChanged();
+    }
 }

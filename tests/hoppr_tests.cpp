@@ -1,5 +1,6 @@
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -14,6 +15,9 @@
 #include <QtTest>
 
 #include "backend.h"
+#include "config.h"
+#include "github.h"
+#include "ticketstate.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -161,6 +165,66 @@ QMap<QString, bool> translatables(const QString &folder, QStringList *problems) 
     return found;
 }
 
+// A stand-in for the gh command line tool: it logs every call, answers
+// "issue list" from a file per repo, and keeps each body it is sent.
+struct FakeGitHub {
+    QTemporaryDir dir;
+    QString program() const { return dir.path() + "/gh"; }
+    QString path(const QString &name) const { return dir.path() + "/" + name; }
+
+    FakeGitHub() {
+        const QByteArray script = "#!/bin/bash\n"
+                                  "dir='" + dir.path().toUtf8() + "'\n"
+                                  "echo \"$*\" >> \"$dir/log\"\n"
+                                  "case \"$1 $2\" in\n"
+                                  "  'issue list') cat \"$dir/${4//\\//_}.json\" ;;\n"
+                                  "  'label list') echo '[{\"name\":\"v1\",\"color\":\"e0af68\"}]' ;;\n"
+                                  "  'issue edit') if [[ \"$*\" == *'--body-file -'* ]]; then cat > \"$dir/body-$3\"; fi ;;\n"
+                                  "esac\n";
+        write(program(), script);
+        QFile::setPermissions(program(), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    }
+    void issues(const QString &repo, const QJsonArray &list) {
+        write(path(QString(repo).replace('/', '_') + ".json"), QJsonDocument(list).toJson());
+    }
+    QStringList calls() const {
+        QFile file(path("log"));
+        return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()).split('\n', Qt::SkipEmptyParts)
+                                              : QStringList();
+    }
+    QString body(int number) const {
+        QFile file(path("body-" + QString::number(number)));
+        return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
+    }
+};
+
+QJsonObject issue(int number, const QString &title, const QStringList &labels, const QString &body = {},
+                  bool closed = false) {
+    QJsonArray names;
+    for (const QString &label : labels)
+        names.append(QJsonObject{{"name", label}});
+    const QString now = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    return {{"number", number}, {"title", title}, {"state", closed ? "CLOSED" : "OPEN"}, {"labels", names},
+            {"body", body}, {"url", "https://github.com/acme/api/issues/" + QString::number(number)},
+            {"updatedAt", now}, {"closedAt", closed ? QJsonValue(now) : QJsonValue()}};
+}
+
+// The sample board: an idea, a queue of two, a blocked ticket and a shipped one.
+QJsonArray sampleIssues() {
+    return {issue(1, "Idea", {}),
+            issue(2, "Queued second", {"hoppr:in-progress", "v1"}, "Text.\n\n<!-- hoppr:state\n{\"rank\": 2}\n-->"),
+            issue(3, "Queued first", {"hoppr:in-progress"}, "<!-- hoppr:state {\"rank\": 1} -->"),
+            issue(4, "Stuck", {"hoppr:blocked"}, "<!-- hoppr:state {\"question\": \"Which way?\"} -->"),
+            issue(5, "Shipped", {"v1"}, {}, true)};
+}
+
+QStringList titles(const QVariantList &columns, int column) {
+    QStringList list;
+    for (const QVariant &t : columns[column].toMap().value("tickets").toList())
+        list << t.toMap().value("title").toString();
+    return list;
+}
+
 } // namespace
 
 class HopprTests : public QObject {
@@ -169,10 +233,213 @@ class HopprTests : public QObject {
 private slots:
     void initTestCase() { QQuickStyle::setStyle("Material"); }
 
-    void primaryActionCounts() {
-        Backend backend;
-        backend.primaryAction();
-        QCOMPARE(backend.count(), 1);
+    void columnsComeFromLabels() {
+        using namespace TicketState;
+        QCOMPARE(columnOf({}, false), Backlog);
+        QCOMPARE(columnOf({"bug", "hoppr:ready"}, false), Ready);
+        QCOMPARE(columnOf({"hoppr:blocked"}, true), Done);
+        // Two column labels left on an issue: the later column wins.
+        QCOMPARE(columnOf({"hoppr:in-review", "hoppr:in-progress"}, false), InReview);
+        QCOMPARE(labelFor(Backlog), QString());
+        QCOMPARE(labelFor(InProgress), QString("hoppr:in-progress"));
+        QCOMPARE(columnFromKey(keyFor(Blocked)), Blocked);
+    }
+
+    void stateBlockRoundTrips() {
+        using namespace TicketState;
+        QVERIFY(readState("Just a description.").isEmpty());
+        const QString body = withState("Do the thing.\n", {{"rank", 1.5}, {"branch", "hoppr/api-1"}});
+        QVERIFY(body.startsWith("Do the thing.\n\n<!-- hoppr:state\n"));
+        QCOMPARE(readState(body).value("rank").toDouble(), 1.5);
+        QCOMPARE(readState(body).value("branch").toString(), QString("hoppr/api-1"));
+        // Writing again replaces the block rather than adding a second one.
+        const QString again = withState(body, {{"rank", 3}});
+        QCOMPARE(again.count("hoppr:state"), 1);
+        QCOMPARE(withoutState(again), QString("Do the thing."));
+        QCOMPARE(withState(QString(), {{"rank", 1}}).count("hoppr:state"), 1);
+    }
+
+    void queueRanksFallBetween() {
+        using namespace TicketState;
+        QCOMPARE(rankBetween(1, 2, true, true), 1.5);
+        QCOMPARE(rankBetween(4, 0, true, false), 5.0);
+        QCOMPARE(rankBetween(0, 1, false, true), 0.0);
+        QCOMPARE(rankBetween(0, 0, false, false), 0.0);
+    }
+
+    void configRoundTrips() {
+        QTemporaryDir dir;
+        Config config(dir.path() + "/sub/config.json");
+        QVERIFY(!config.load());
+        config.projects.append({"Alcove", {{"alcove/alcove-api", "api"}}, {{"Releases", {"v1", "v2"}}}, "mini-02"});
+        config.machines.append({"mini-02", "mini-02.lab", "dev", "agent", {}});
+        QVERIFY(config.save());
+
+        Config again(dir.path() + "/sub/config.json");
+        QVERIFY(again.load());
+        QCOMPARE(again.projects.size(), 1);
+        QCOMPARE(again.projects[0].repos[0].tag, QString("api"));
+        QCOMPARE(again.projects[0].labelSets[0].labels, QStringList({"v1", "v2"}));
+        QCOMPARE(again.projects[0].runner, QString("mini-02"));
+        QCOMPARE(again.machines[0].host, QString("mini-02.lab"));
+    }
+
+    void tagsDropTheProjectsName() {
+        QCOMPARE(Config::defaultTag("Alcove", "acme/alcove-api"), QString("api"));
+        QCOMPARE(Config::defaultTag("Alcove", "acme/alcove_ios"), QString("ios"));
+        QCOMPARE(Config::defaultTag("Alcove", "acme/website"), QString("website"));
+        QCOMPARE(Config::defaultTag("Alcove", "acme/alcove"), QString("alcove"));
+    }
+
+    void addingAProjectChecksItsRepos() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
+        QVERIFY(!backend.addProject("", "acme/api").isEmpty());
+        QVERIFY(!backend.addProject("Acme", "").isEmpty());
+        QVERIFY(!backend.addProject("Acme", "not-a-repo").isEmpty());
+        QCOMPARE(backend.addProject("Acme", "https://github.com/acme/acme-api.git\nacme/web site\n"), QString());
+        QVERIFY(!backend.addProject("acme", "acme/api").isEmpty());
+        QCOMPARE(backend.projects().size(), 1);
+        const QVariantList repos = backend.repos();
+        QCOMPARE(repos[0].toMap().value("repo").toString(), QString("acme/acme-api"));
+        QCOMPARE(repos[0].toMap().value("tag").toString(), QString("api"));
+        QCOMPARE(repos[1].toMap().value("tag").toString(), QString("site"));
+        // It was saved.
+        Config saved(dir.path() + "/config.json");
+        QVERIFY(saved.load());
+        QCOMPARE(saved.projects.size(), 1);
+    }
+
+    void boardReadsGitHub() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
+        QCOMPARE(backend.addProject("Acme", "acme/api"), QString());
+        QTRY_VERIFY(!backend.loading());
+        QCOMPARE(backend.error(), QString());
+
+        const QVariantList columns = backend.columns();
+        QCOMPARE(columns.size(), 6);
+        QCOMPARE(titles(columns, TicketState::Backlog), QStringList({"Idea"}));
+        // The queue runs by rank, not by number.
+        QCOMPARE(titles(columns, TicketState::InProgress), QStringList({"Queued first", "Queued second"}));
+        QCOMPARE(titles(columns, TicketState::Blocked), QStringList({"Stuck"}));
+        QCOMPARE(titles(columns, TicketState::Done), QStringList({"Shipped"}));
+        const QVariantMap stuck = columns[TicketState::Blocked].toMap().value("tickets").toList()[0].toMap();
+        QCOMPARE(stuck.value("question").toString(), QString("Which way?"));
+        QCOMPARE(stuck.value("tag").toString(), QString("api"));
+        // Hoppr's own labels never show as the ticket's labels.
+        const QVariantMap second = columns[TicketState::InProgress].toMap().value("tickets").toList()[1].toMap();
+        QCOMPARE(second.value("labels").toList().size(), 1);
+        QCOMPARE(second.value("queuePosition").toInt(), 2);
+        QCOMPARE(backend.projects()[0].toMap().value("blocked").toInt(), 1);
+
+        backend.setLabelFilter("v1");
+        QCOMPARE(titles(backend.columns(), TicketState::InProgress), QStringList({"Queued second"}));
+        // A filtered queue still numbers tickets by their place in the whole queue.
+        QCOMPARE(backend.columns()[TicketState::InProgress].toMap().value("tickets").toList()[0].toMap()
+                     .value("queuePosition").toInt(), 2);
+        backend.setLabelFilter({});
+        backend.toggleRepo("acme/api");
+        QVERIFY(titles(backend.columns(), TicketState::Backlog).isEmpty());
+    }
+
+    void movingIntoTheQueueWritesLabelAndRank() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
+        backend.addProject("Acme", "acme/api");
+        QTRY_VERIFY(!backend.loading());
+
+        // The idea goes between the two queued tickets, and shows there at once.
+        backend.moveTicket("acme/api#1", "in-progress", "acme/api#2");
+        QCOMPARE(titles(backend.columns(), TicketState::InProgress),
+                 QStringList({"Queued first", "Idea", "Queued second"}));
+        QTRY_COMPARE(backend.pendingWrites(), 0);
+        const QStringList calls = gh.calls();
+        QVERIFY(calls.contains("label create hoppr:in-progress --repo acme/api --color 9ece6a --description Hoppr board column --force"));
+        QVERIFY(calls.contains("issue edit 1 --repo acme/api --add-label hoppr:in-progress --body-file -"));
+        QCOMPARE(TicketState::readState(gh.body(1)).value("rank").toDouble(), 1.5);
+
+        // Blocked back to the top of the queue: label swapped, ranked first.
+        backend.moveTicket("acme/api#4", "in-progress", "acme/api#3");
+        QTRY_COMPARE(backend.pendingWrites(), 0);
+        QVERIFY(gh.calls().contains(
+            "issue edit 4 --repo acme/api --add-label hoppr:in-progress --remove-label hoppr:blocked --body-file -"));
+        QCOMPARE(TicketState::readState(gh.body(4)).value("rank").toDouble(), 0.0);
+        QCOMPARE(TicketState::readState(gh.body(4)).value("question").toString(), QString("Which way?"));
+
+        // Done Done closes the issue; out of it reopens.
+        backend.moveTicket("acme/api#2", "done", {});
+        QTRY_COMPARE(backend.pendingWrites(), 0);
+        QVERIFY(gh.calls().contains("issue edit 2 --repo acme/api --remove-label hoppr:in-progress"));
+        QVERIFY(gh.calls().contains("issue close 2 --repo acme/api"));
+        backend.moveTicket("acme/api#5", "ready", {});
+        QTRY_COMPARE(backend.pendingWrites(), 0);
+        QVERIFY(gh.calls().contains("issue reopen 5 --repo acme/api"));
+        QCOMPARE(backend.error(), QString());
+    }
+
+    void planningSwapsLabels() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
+        backend.addProject("Acme", "acme/api");
+        QTRY_VERIFY(!backend.loading());
+
+        QCOMPARE(backend.planColumns().size(), 1);  // only "not planned"
+        QCOMPARE(backend.addPlanColumn("v1"), QString());
+        QCOMPARE(backend.addPlanColumn("v2"), QString());
+        QVERIFY(!backend.addPlanColumn("v1").isEmpty());
+        QVERIFY(!backend.addPlanColumn("hoppr:ready").isEmpty());
+        QCOMPARE(backend.labelSets(), QStringList({"Plan"}));
+
+        QVariantList plan = backend.planColumns();
+        QCOMPARE(plan.size(), 3);
+        QCOMPARE(titles(plan, 0), QStringList({"Stuck", "Queued first", "Idea"}));
+        // v1 is the queued ticket and the shipped one: one of two done.
+        QCOMPARE(titles(plan, 1), QStringList({"Queued second", "Shipped"}));
+        QCOMPARE(plan[1].toMap().value("done").toInt(), 1);
+        QCOMPARE(plan[1].toMap().value("total").toInt(), 2);
+
+        backend.planMove("acme/api#2", "v1", "v2");
+        plan = backend.planColumns();
+        QCOMPARE(titles(plan, 2), QStringList({"Queued second"}));
+        backend.planMove("acme/api#1", "", "v1");
+        QTRY_COMPARE(backend.pendingWrites(), 0);
+        QVERIFY(gh.calls().contains("issue edit 2 --repo acme/api --add-label v2 --remove-label v1"));
+        QVERIFY(gh.calls().contains("issue edit 1 --repo acme/api --add-label v1"));
+        QVERIFY(gh.calls().contains("label create v2 --repo acme/api --color e0af68 --description  --force"));
+
+        backend.removePlanColumn("v2");
+        QCOMPARE(backend.planColumns().size(), 2);
+        Config saved(dir.path() + "/config.json");
+        QVERIFY(saved.load());
+        QCOMPARE(saved.projects[0].labelSets[0].labels, QStringList({"v1"}));
+    }
+
+    void gitHubProblemsAreShown() {
+        QTemporaryDir dir;
+        Config config(dir.path() + "/config.json");
+        GitHub github(dir.path() + "/no-such-gh");
+        Backend backend(&config, &github);
+        backend.addProject("Acme", "acme/api");
+        QTRY_VERIFY(!backend.loading());
+        QVERIFY(backend.error().contains("isn't installed"));
+        backend.dismissError();
+        QCOMPARE(backend.error(), QString());
     }
 
     void themeFallsBack() {
@@ -362,13 +629,18 @@ private slots:
         QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
     }
 
-    void windowLoadsAndAnswersTheKeyboard() {
-        // A temp language and theme, so the test never depends on the desktop's.
+    void windowShowsTheBoards() {
+        // A temp language, theme, config and gh, so the test never depends on
+        // the desktop's or touches GitHub.
         QTemporaryDir dir;
         Translator translator(dir.path() + "/language");
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
-        Backend backend;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -387,27 +659,45 @@ private slots:
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
 
-        auto *count = item(window->contentItem(), "count");
-        QVERIFY(count);
-        QTest::keyClick(window, Qt::Key_Space);
-        QCOMPARE(count->property("text").toString(), QString("1 press"));
-        QTest::keyClick(window, Qt::Key_Space);
-        QCOMPARE(count->property("text").toString(), QString("2 presses"));
-        QCOMPARE(backend.count(), 2);
+        // No projects: the window says how to add one, and N opens the dialog.
+        auto *first = item(window->contentItem(), "firstProject");
+        QVERIFY(first && first->isVisible());
+        auto *dialog = window->findChild<QObject *>("addProject");
+        QTest::keyClick(window, Qt::Key_N);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        // Typing in the dialog doesn't fire the single-key shortcuts.
+        for (const char c : QByteArray("Acme")) QTest::keyClick(window, c);
+        QVERIFY(dialog->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!dialog->property("visible").toBool());
 
-        // The caption reads on the accent: black on the fallback yellow.
-        auto *button = item(window->contentItem(), "countButton");
-        QVERIFY(button);
-        QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
-                 theme.accentForeground());
+        QCOMPARE(backend.addProject("Acme", "acme/api"), QString());
+        QTRY_VERIFY(!backend.loading());
+        QTRY_VERIFY(item(window->contentItem(), "column-in-progress"));
+        QVERIFY(item(window->contentItem(), "projectTab0"));
+        // The blocked ticket's question is on its card.
+        QTRY_VERIFY(item(window->contentItem(), "column-blocked")->isVisible());
+
+        QTest::keyClick(window, Qt::Key_P);
+        QCOMPARE(backend.view(), QString("plan"));
+        QTRY_VERIFY(item(window->contentItem(), "plan-none"));
+        auto *addColumn = window->findChild<QObject *>("addColumn");
+        QTest::keyClick(window, Qt::Key_L);
+        QTRY_VERIFY(addColumn->property("opened").toBool());
+        for (const char c : QByteArray("v1")) QTest::keyClick(window, c);
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_VERIFY(!addColumn->property("visible").toBool());
+        QTRY_VERIFY(item(window->contentItem(), "plan-v1"));
+        QTest::keyClick(window, Qt::Key_P);
+        QCOMPARE(backend.view(), QString("flow"));
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');
         QTRY_VERIFY(help->property("opened").toBool());
-        // A Material popup animates out: `opened` drops at once, `visible` after.
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!help->property("visible").toBool());
 
+        QTRY_COMPARE(backend.pendingWrites(), 0);
         QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join('\n')));
         QCoreApplication::removeTranslator(&translator);
     }

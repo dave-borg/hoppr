@@ -1,0 +1,50 @@
+#pragma once
+
+#include <QJsonArray>
+#include <QObject>
+#include <QQueue>
+#include <QStringList>
+#include <functional>
+
+// GitHub, through the gh command line tool. Hoppr never sees a token: gh
+// keeps the login. Every call is asynchronous, and writes go out one at a
+// time, in order, so two quick moves of one ticket land as made.
+class GitHub : public QObject {
+    Q_OBJECT
+
+public:
+    // Tests pass a fake gh script.
+    explicit GitHub(const QString &program = "gh", QObject *parent = nullptr);
+    ~GitHub() override;
+
+    using Done = std::function<void(bool ok, const QByteArray &output, const QString &error)>;
+
+    void fetchIssues(const QString &repo, Done done);
+    void fetchLabels(const QString &repo, Done done);
+    // Labels to add and take off, and the new body when it changes (a null
+    // QString leaves the body alone).
+    void editIssue(const QString &repo, int number, const QStringList &add, const QStringList &remove,
+                   const QString &body, Done done);
+    void setClosed(const QString &repo, int number, bool closed, Done done);
+    void createLabel(const QString &repo, const QString &name, const QString &color, const QString &description,
+                     Done done);
+
+    int pendingWrites() const { return m_writes.size() + (m_writing ? 1 : 0); }
+
+signals:
+    void pendingWritesChanged();
+
+private:
+    struct Job {
+        QStringList args;
+        QByteArray input;
+        Done done;
+    };
+    void run(const Job &job);
+    void write(const QStringList &args, const QByteArray &input, Done done);
+    void nextWrite();
+
+    QString m_program;
+    QQueue<Job> m_writes;
+    bool m_writing = false;
+};

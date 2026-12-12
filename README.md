@@ -2,13 +2,17 @@
 
 A Kanban board for GitHub issues that feeds tickets to Claude Code one at a time.
 
+![The Flow board for a project with six repos](docs/screenshot.png)
+
 You write and review tickets. Hoppr runs them. Each project gets its own board, which pulls
 issues from several GitHub repos. Put tickets in **In Progress** and Hoppr hands the top one to
 Claude Code on a runner machine (a Mac Mini on your network, over SSH). If Claude needs an answer
 from you, the ticket moves to **Blocked** and the next one starts. Once you answer, it goes back
 to the top of the queue.
 
-> Status: early. The mockups are done and the app is being built.
+> Status: early. The boards work against GitHub today: projects across several repos, the Flow
+> board, the Plan board, and drag and drop that writes to the issues. The runner that hands
+> tickets to Claude Code is next. See [docs/architecture.md](docs/architecture.md).
 
 ## Columns
 
@@ -27,11 +31,26 @@ to the top of the queue.
   ticket left is Blocked.
 - **Everything on a branch.** One branch per ticket, committed and pushed at every step.
 - **State lives on GitHub.** Column, queue order, branch and session are stored on the issue as
-  labels and one hidden comment, and Claude writes them itself. Reinstall Hoppr, add the repos
+  labels and a hidden block at the end of the issue body, and Claude writes them itself. Reinstall Hoppr, add the repos
   again, and every ticket comes back where it was. Only machines and project lists are kept by
   the app.
 - **Labels are the plan.** A second view lays out tickets by GitHub labels you choose
   (`v1`, `v2`, `launch`…), so you plan by dragging, not by naming conventions.
+
+## Shortcuts
+
+| Key | Action |
+| --- | --- |
+| 1–9 | Switch project |
+| P | Switch between Flow and Plan |
+| N | New project |
+| L | Add a label column to the plan |
+| R | Read GitHub again |
+| ? | Show the shortcuts |
+| Q | Quit |
+
+Hoppr talks to GitHub through the [GitHub CLI](https://cli.github.com), so install it and run
+`gh auth login` first.
 
 ## Building
 

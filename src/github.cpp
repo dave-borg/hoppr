@@ -1,0 +1,116 @@
+#include "github.h"
+
+#include <QEventLoopLocker>
+#include <QProcess>
+#include <memory>
+
+GitHub::GitHub(const QString &program, QObject *parent) : QObject(parent), m_program(program) {}
+
+GitHub::~GitHub() {
+    // The app holds the event loop open until writes finish, so anything
+    // still running here is a read nobody will look at. Stop it quietly.
+    for (QProcess *process : findChildren<QProcess *>()) {
+        process->disconnect();
+        process->kill();
+        process->waitForFinished(1000);
+    }
+}
+
+void GitHub::run(const Job &job) {
+    auto *process = new QProcess(this);
+    // A write still on its way to GitHub keeps the app alive after its
+    // window closes, so a move is never lost halfway. The handlers below own
+    // the locker, so it is let go when the process is deleted or disconnected.
+    auto locker = std::make_shared<QEventLoopLocker>();
+    connect(process, &QProcess::errorOccurred, this, [process, locker, done = job.done, program = m_program](
+                                                         QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart)
+            return;
+        process->deleteLater();
+        done(false, {}, tr("The GitHub CLI (%1) isn't installed. Install github-cli and run gh auth login.").arg(program));
+    });
+    connect(process, &QProcess::finished, this, [process, locker, done = job.done](int code, QProcess::ExitStatus status) {
+        process->deleteLater();
+        const QByteArray output = process->readAllStandardOutput();
+        if (status != QProcess::NormalExit || code != 0) {
+            QString error = QString::fromUtf8(process->readAllStandardError()).trimmed();
+            if (error.isEmpty())
+                error = tr("gh stopped with code %1").arg(code);
+            done(false, output, error);
+        } else {
+            done(true, output, {});
+        }
+    });
+    process->start(m_program, job.args);
+    if (!job.input.isEmpty()) {
+        process->write(job.input);
+    }
+    process->closeWriteChannel();
+}
+
+void GitHub::write(const QStringList &args, const QByteArray &input, Done done) {
+    m_writes.enqueue({args, input, std::move(done)});
+    emit pendingWritesChanged();
+    if (!m_writing)
+        nextWrite();
+}
+
+void GitHub::nextWrite() {
+    if (m_writes.isEmpty()) {
+        m_writing = false;
+        emit pendingWritesChanged();
+        return;
+    }
+    m_writing = true;
+    Job job = m_writes.dequeue();
+    const Done done = job.done;
+    job.done = [this, done](bool ok, const QByteArray &output, const QString &error) {
+        done(ok, output, error);
+        nextWrite();
+    };
+    run(job);
+}
+
+void GitHub::fetchIssues(const QString &repo, Done done) {
+    run({{"issue", "list", "--repo", repo, "--state", "all", "--limit", "500", "--json",
+          "number,title,state,labels,body,url,updatedAt,closedAt"},
+         {},
+         std::move(done)});
+}
+
+void GitHub::fetchLabels(const QString &repo, Done done) {
+    run({{"label", "list", "--repo", repo, "--limit", "500", "--json", "name,color"}, {}, std::move(done)});
+}
+
+void GitHub::editIssue(const QString &repo, int number, const QStringList &add, const QStringList &remove,
+                       const QString &body, Done done) {
+    QStringList args{"issue", "edit", QString::number(number), "--repo", repo};
+    if (!add.isEmpty())
+        args << "--add-label" << add.join(',');
+    if (!remove.isEmpty())
+        args << "--remove-label" << remove.join(',');
+    QByteArray input;
+    if (!body.isNull()) {
+        // Through stdin, so a body of any length or content is passed as is.
+        args << "--body-file" << "-";
+        input = body.toUtf8();
+        if (input.isEmpty())
+            input = " ";
+    }
+    if (add.isEmpty() && remove.isEmpty() && body.isNull()) {
+        done(true, {}, {});
+        return;
+    }
+    write(args, input, std::move(done));
+}
+
+void GitHub::setClosed(const QString &repo, int number, bool closed, Done done) {
+    write({"issue", closed ? "close" : "reopen", QString::number(number), "--repo", repo}, {}, std::move(done));
+}
+
+void GitHub::createLabel(const QString &repo, const QString &name, const QString &color, const QString &description,
+                         Done done) {
+    // --force updates a label that already exists instead of failing.
+    write({"label", "create", name, "--repo", repo, "--color", color, "--description", description, "--force"}, {},
+          std::move(done));
+}

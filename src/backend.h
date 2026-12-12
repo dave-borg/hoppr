@@ -1,20 +1,134 @@
 #pragma once
 
+#include <QDateTime>
+#include <QHash>
+#include <QJsonObject>
 #include <QObject>
+#include <QSet>
+#include <QVariantList>
+#include <functional>
 
+#include "config.h"
+#include "github.h"
+#include "ticketstate.h"
+
+struct Ticket {
+    QString id;  // owner/name#number, unique across every project
+    QString repo;
+    int number = 0;
+    QString title;
+    QString body;
+    QString url;
+    QStringList labels;  // without Hoppr's own
+    TicketState::Column column = TicketState::Backlog;
+    bool closed = false;
+    QDateTime updatedAt;
+    QDateTime closedAt;
+    QJsonObject state;
+};
+
+// The boards. Every project's tickets, read from GitHub, laid out for the
+// window as the Flow board (columns by where the work is) or the Plan board
+// (columns by label), filtered by repo and label. A move shows at once and is
+// written to GitHub behind it; if GitHub refuses, the board reloads and says so.
 class Backend : public QObject {
     Q_OBJECT
-    Q_PROPERTY(int count READ count NOTIFY countChanged)
+    Q_PROPERTY(QVariantList projects READ projects NOTIFY projectsChanged)
+    Q_PROPERTY(int currentProject READ currentProject WRITE setCurrentProject NOTIFY currentProjectChanged)
+    Q_PROPERTY(QString view READ view WRITE setView NOTIFY viewChanged)
+    Q_PROPERTY(QVariantList repos READ repos NOTIFY boardChanged)
+    Q_PROPERTY(QVariantList labels READ labels NOTIFY boardChanged)
+    Q_PROPERTY(QString labelFilter READ labelFilter WRITE setLabelFilter NOTIFY boardChanged)
+    Q_PROPERTY(QVariantList columns READ columns NOTIFY boardChanged)
+    Q_PROPERTY(QStringList labelSets READ labelSets NOTIFY boardChanged)
+    Q_PROPERTY(int currentLabelSet READ currentLabelSet WRITE setCurrentLabelSet NOTIFY boardChanged)
+    Q_PROPERTY(QVariantList planColumns READ planColumns NOTIFY boardChanged)
+    Q_PROPERTY(bool loading READ loading NOTIFY statusChanged)
+    Q_PROPERTY(QString error READ error NOTIFY statusChanged)
+    Q_PROPERTY(QDateTime lastSynced READ lastSynced NOTIFY statusChanged)
+    Q_PROPERTY(int pendingWrites READ pendingWrites NOTIFY statusChanged)
 
 public:
-    explicit Backend(QObject *parent = nullptr) : QObject(parent) {}
+    // Tests pass their own config file and a fake gh.
+    explicit Backend(Config *config = nullptr, GitHub *github = nullptr, QObject *parent = nullptr);
 
-    int count() const { return m_count; }
-    Q_INVOKABLE void primaryAction();
+    QVariantList projects() const;
+    int currentProject() const { return m_current; }
+    void setCurrentProject(int index);
+    QString view() const { return m_view; }
+    void setView(const QString &view);
+    QVariantList repos() const;
+    QVariantList labels() const;
+    QString labelFilter() const { return m_labelFilter; }
+    void setLabelFilter(const QString &label);
+    QVariantList columns() const;
+    QStringList labelSets() const;
+    int currentLabelSet() const;
+    void setCurrentLabelSet(int index);
+    QVariantList planColumns() const;
+    bool loading() const { return m_loading > 0; }
+    QString error() const { return m_error; }
+    QDateTime lastSynced() const { return m_lastSynced; }
+    int pendingWrites() const { return m_github->pendingWrites(); }
+
+    // Reads every project's issues and labels from GitHub.
+    Q_INVOKABLE void refresh();
+    // "owner/name" per line, optionally followed by the tag to show. Answers
+    // an error to show, or nothing when the project was added.
+    Q_INVOKABLE QString addProject(const QString &name, const QString &repoLines);
+    Q_INVOKABLE void removeProject(int index);
+    Q_INVOKABLE void toggleRepo(const QString &repo);
+    // Moves a ticket to a Flow column, before another ticket (or to the end
+    // when beforeId is empty). Only In Progress keeps an order you set: it is
+    // the queue.
+    Q_INVOKABLE void moveTicket(const QString &id, const QString &columnKey, const QString &beforeId);
+    // Moves a ticket between Plan columns: takes off the label it was under,
+    // when that is one of the set's, and puts on the new one. An empty label
+    // is the "not planned" column.
+    Q_INVOKABLE void planMove(const QString &id, const QString &fromLabel, const QString &toLabel);
+    Q_INVOKABLE QString addPlanColumn(const QString &label);
+    Q_INVOKABLE void removePlanColumn(const QString &label);
+    Q_INVOKABLE void dismissError();
+    Q_INVOKABLE QString ticketUrl(const QString &id) const;
+
+    QList<Ticket> tickets(int project) const { return m_tickets.value(project); }
 
 signals:
-    void countChanged();
+    void projectsChanged();
+    void currentProjectChanged();
+    void viewChanged();
+    void boardChanged();
+    void statusChanged();
 
 private:
-    int m_count = 0;
+    const ProjectConfig *project() const;
+    ProjectConfig *project();
+    Ticket *find(const QString &id);
+    QString tagOf(const QString &repo) const;
+    int repoIndex(const QString &repo) const;
+    QVariantMap toVariant(const Ticket &ticket, int queuePosition) const;
+    bool shown(const Ticket &ticket) const;
+    QList<const Ticket *> inColumn(int project, TicketState::Column column) const;
+    void setTickets(int project, const QString &repo, const QByteArray &json);
+    void fail(const QString &message);
+    void saveConfig();
+    void started();
+    void finished();
+    // Creates Hoppr's column labels in a repo once per run, so the first move
+    // into a column never fails for want of its label.
+    void ensureColumnLabels(const QString &repo);
+
+    Config *m_config;
+    GitHub *m_github;
+    int m_current = 0;
+    QString m_view = "flow";
+    QHash<int, QList<Ticket>> m_tickets;
+    QHash<QString, QString> m_labelColors;  // name to hex, across every repo
+    QHash<int, QSet<QString>> m_hiddenRepos;
+    QHash<int, int> m_labelSet;
+    QSet<QString> m_labelledRepos;
+    QString m_labelFilter;
+    int m_loading = 0;
+    QString m_error;
+    QDateTime m_lastSynced;
 };

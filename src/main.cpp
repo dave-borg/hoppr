@@ -1,4 +1,4 @@
-// hoppr — one line on what it does.
+// hoppr — a Kanban board for GitHub issues that feeds tickets to Claude Code one at a time.
 
 #include <QGuiApplication>
 #include <QIcon>
@@ -11,6 +11,8 @@
 #include <QUrl>
 
 #include "backend.h"
+#include "config.h"
+#include "github.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -33,7 +35,11 @@ int main(int argc, char *argv[]) {
     app.installTranslator(&translator);
 
     Theme theme;
-    Backend backend;
+    // HOPPR_CONFIG and HOPPR_GH point the app at another setup and another
+    // gh, for demos and screenshots that must not touch the user's own.
+    Config config(qEnvironmentVariable("HOPPR_CONFIG"));
+    GitHub github(qEnvironmentVariable("HOPPR_GH", "gh"));
+    Backend backend(&config, &github);
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
@@ -43,6 +49,7 @@ int main(int argc, char *argv[]) {
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+    backend.refresh();
 
     // `omarchy agent look app` runs the app offscreen with these set, to see
     // the window without a display: size it to OMARCHY_LOOK_SIZE when given,
