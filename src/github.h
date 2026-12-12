@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QObject>
 #include <QQueue>
 #include <QStringList>
@@ -27,6 +28,13 @@ public:
     // QString leaves the body alone).
     void editIssue(const QString &repo, int number, const QStringList &add, const QStringList &remove,
                    const QString &body, Done done);
+    // Changes some of the ticket's state fields, and its labels, without
+    // losing anything someone else wrote meanwhile: reads the issue as it is
+    // now, sets only these fields in its state block (a null value removes
+    // one), keeps the rest of the body as found, and writes it straight after.
+    // Answers the body that was written.
+    void updateState(const QString &repo, int number, const QJsonObject &fields, const QStringList &add,
+                     const QStringList &remove, Done done);
     void setClosed(const QString &repo, int number, bool closed, Done done);
     void createLabel(const QString &repo, const QString &name, const QString &color, const QString &description,
                      Done done);

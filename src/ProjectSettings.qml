@@ -21,6 +21,8 @@ Dialog {
     property string problem: ""
     property bool confirmingRemove: false
 
+    signal machinesRequested()
+
     onAboutToShow: {
         problem = ""
         confirmingRemove = false
@@ -68,6 +70,32 @@ Dialog {
             placeholderText: qsTr("Project name")
             Material.roundedScale: theme.radius
             onEditingFinished: root.problem = backend.renameProject(text)
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 12
+            Label {
+                text: qsTr("Runs on")
+                font.bold: true
+            }
+            ComboBox {
+                id: runnerField
+                objectName: "runnerField"
+                Layout.fillWidth: true
+                implicitHeight: 40
+                Material.roundedScale: theme.radius
+                model: [qsTr("No machine: tickets wait")].concat(runners.names)
+                currentIndex: Math.max(0, runners.names.indexOf(root.project.runner || "") + 1)
+                onActivated: index => backend.setProjectRunner(index === 0 ? "" : runners.names[index - 1])
+            }
+            Button {
+                text: runners.names.length === 0 ? qsTr("Add a machine") : qsTr("Machines")
+                flat: true
+                focusPolicy: Qt.NoFocus
+                Material.roundedScale: theme.radius
+                onClicked: root.machinesRequested()
+            }
         }
 
         Label {

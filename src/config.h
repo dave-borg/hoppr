@@ -27,12 +27,20 @@ struct ProjectConfig {
 
 struct MachineConfig {
     QString name;
-    QString host;
-    QString user;
-    // "agent": ssh's own config and agent. "file": keyPath. Hoppr never
-    // stores a private key, only where one is.
+    QString host;  // an address, or a Host from ~/.ssh/config
+    QString user;  // empty: ssh's own default
+    int port = 0;  // 0: ssh's own default
+    // "agent": ssh's own config and agent. "file": keyPath, whose passphrase,
+    // if it has one, is kept in the desktop's keyring, never here. Hoppr
+    // never stores a private key, only where one is.
     QString keyMode = "agent";
     QString keyPath;
+    // Where Hoppr keeps its clones and worktrees on the machine. Beside the
+    // user's own checkouts, never inside them.
+    QString workspace = "~/dev/hoppr";
+    // Folders to put first on PATH for every command, for tools installed
+    // somewhere a non-interactive shell doesn't look.
+    QString extraPath;
 };
 
 class Config {
@@ -54,6 +62,8 @@ public:
 
     static QJsonObject toJson(const ProjectConfig &project);
     static ProjectConfig projectFromJson(const QJsonObject &json);
+    static QJsonObject toJson(const MachineConfig &machine);
+    static MachineConfig machineFromJson(const QJsonObject &json);
 
 private:
     QString m_path;

@@ -45,6 +45,7 @@ QVariantList Backend::projects() const {
         const QList<const Ticket *> blocked = inColumn(p, Blocked);
         const QList<const Ticket *> queued = inColumn(p, InProgress);
         list.append(QVariantMap{{"name", m_config->projects[p].name},
+                                {"runner", m_config->projects[p].runner},
                                 {"blocked", int(blocked.size())},
                                 {"queued", int(queued.size())}});
     }
@@ -386,7 +387,7 @@ void Backend::moveTicket(const QString &id, const QString &columnKey, const QStr
     if (from == to && to != InProgress)
         return;
 
-    QString body;  // null: the body stays as it is
+    QJsonObject fields;  // the state fields this move changes
     if (to == InProgress) {
         QList<const Ticket *> queue = inColumn(m_current, InProgress);
         queue.removeIf([&](const Ticket *q) { return q->id == id; });
@@ -398,8 +399,7 @@ void Backend::moveTicket(const QString &id, const QString &columnKey, const QStr
         const double rank = rankBetween(hasBefore ? rankOf(*queue[at - 1]) : 0, hasAfter ? rankOf(*queue[at]) : 0,
                                         hasBefore, hasAfter);
         t->state.insert("rank", rank);
-        body = withState(t->body, t->state);
-        t->body = body;
+        fields.insert("rank", rank);
     }
 
     const QString repo = t->repo;
@@ -425,7 +425,22 @@ void Backend::moveTicket(const QString &id, const QString &columnKey, const QStr
     };
     if (!add.isEmpty())
         ensureColumnLabels(repo);
-    m_github->editIssue(repo, number, add, remove, body, check);
+    if (fields.isEmpty()) {
+        m_github->editIssue(repo, number, add, remove, QString(), check);
+    } else {
+        // The queue order is Hoppr's to write, but the rest of the body may
+        // have changed since the board read it (the runner's progress, the
+        // user's own edits): only the rank is written over what is there now.
+        m_github->updateState(repo, number, fields, add, remove,
+                              [this, id, check](bool ok, const QByteArray &body, const QString &error) {
+                                  if (ok)
+                                      if (Ticket *t = find(id)) {
+                                          t->body = QString::fromUtf8(body);
+                                          t->state = readState(t->body);
+                                      }
+                                  check(ok, body, error);
+                              });
+    }
     if ((to == Done) != (from == Done))
         m_github->setClosed(repo, number, to == Done, check);
 }
@@ -718,3 +733,19 @@ void Backend::saveConfig() {
 }
 
 QString Backend::logPath() const { return Log::path(); }
+
+void Backend::setProjectRunner(const QString &machine) {
+    ProjectConfig *p = project();
+    if (!p || p->runner == machine)
+        return;
+    p->runner = machine;
+    saveConfig();
+    qCInfo(lcBoard).noquote() << "project" << p->name << "runs on" << (machine.isEmpty() ? "nothing" : machine);
+    emit projectsChanged();
+}
+
+void Backend::reloadProjects() {
+    // Another part of the app changed the shared config (a machine removed
+    // or renamed): show the projects as they are now.
+    emit projectsChanged();
+}

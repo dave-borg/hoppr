@@ -5,6 +5,7 @@
 
 Q_DECLARE_LOGGING_CATEGORY(lcGitHub)
 Q_DECLARE_LOGGING_CATEGORY(lcBoard)
+Q_DECLARE_LOGGING_CATEGORY(lcRemote)
 
 // Hoppr's log: every message Qt or Hoppr logs, with the time and where it came
 // from, appended to a file so a problem can be looked at after the fact. The

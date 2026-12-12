@@ -20,7 +20,7 @@ ApplicationWindow {
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     readonly property bool hasProjects: backend.projects.length > 0
-    readonly property bool typing: addProject.opened || addColumn.opened || settings.opened
+    readonly property bool typing: addProject.opened || addColumn.opened || settings.opened || machines.opened
     readonly property Item cardLayer: dragLayer
     readonly property color line: Qt.alpha(theme.foreground, 0.09)
     readonly property color raised: Qt.tint(theme.background, Qt.alpha(theme.foreground, 0.03))
@@ -63,6 +63,7 @@ ApplicationWindow {
     Shortcut { sequence: "N"; enabled: !win.typing; onActivated: addProject.open() }
     Shortcut { sequence: "R"; enabled: !win.typing; onActivated: backend.refresh() }
     Shortcut { sequence: "S"; enabled: !win.typing && win.hasProjects; onActivated: settings.open() }
+    Shortcut { sequence: "M"; enabled: !win.typing; onActivated: machines.open() }
     Shortcut {
         sequence: "P"
         enabled: !win.typing && win.hasProjects
@@ -187,6 +188,17 @@ ApplicationWindow {
                     }
 
                     Item { Layout.fillWidth: true }
+
+                    Button {
+                        objectName: "machinesButton"
+                        text: qsTr("Machines")
+                        flat: true
+                        focusPolicy: Qt.NoFocus
+                        Material.roundedScale: theme.radius
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("Runner machines (M)")
+                        onClicked: machines.open()
+                    }
 
                     Label {
                         visible: win.hasProjects
@@ -695,6 +707,12 @@ ApplicationWindow {
     ProjectSettings {
         id: settings
         objectName: "projectSettings"
+        onMachinesRequested: { close(); machines.open() }
+    }
+
+    MachinesDialog {
+        id: machines
+        objectName: "machinesDialog"
     }
 
     Popup {
@@ -721,6 +739,7 @@ ApplicationWindow {
                     { keys: "P", action: qsTr("Switch between Flow and Plan") },
                     { keys: "N", action: qsTr("New project") },
                     { keys: "S", action: qsTr("Project settings: repos, tags, name") },
+                    { keys: "M", action: qsTr("Runner machines") },
                     { keys: "L", action: qsTr("Add a label column to the plan") },
                     { keys: "R", action: qsTr("Read GitHub again") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },

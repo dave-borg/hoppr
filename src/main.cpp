@@ -14,10 +14,19 @@
 #include "config.h"
 #include "github.h"
 #include "log.h"
+#include "remote.h"
+#include "runners.h"
 #include "theme.h"
 #include "translator.h"
 
 int main(int argc, char *argv[]) {
+    // ssh runs Hoppr as its askpass helper to unlock a key: answer from the
+    // keyring and exit, before anything needs a display.
+    if (qEnvironmentVariableIsSet("HOPPR_ASKPASS")) {
+        QCoreApplication helper(argc, argv);
+        return Remote::askpass(argc > 1 ? QString::fromLocal8Bit(argv[1]) : QString());
+    }
+
     QGuiApplication app(argc, argv);
     app.setApplicationName("hoppr");
     app.setApplicationVersion("0.1.0");
@@ -40,17 +49,21 @@ int main(int argc, char *argv[]) {
     app.installTranslator(&translator);
 
     Theme theme;
-    // HOPPR_CONFIG and HOPPR_GH point the app at another setup and another
-    // gh, for demos and screenshots that must not touch the user's own.
+    // HOPPR_CONFIG, HOPPR_GH and HOPPR_SSH point the app at another setup,
+    // gh and ssh, for demos and screenshots that must not touch the user's own.
     Config config(qEnvironmentVariable("HOPPR_CONFIG"));
     GitHub github(qEnvironmentVariable("HOPPR_GH", "gh"));
     Backend backend(&config, &github);
+    Remote remote(qEnvironmentVariable("HOPPR_SSH", "ssh"));
+    Runners runners(&config, &remote);
+    QObject::connect(&runners, &Runners::machineRemoved, &backend, &Backend::reloadProjects);
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
+    engine.rootContext()->setContextProperty("runners", &runners);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;

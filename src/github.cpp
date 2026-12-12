@@ -1,5 +1,9 @@
 #include "github.h"
 #include "log.h"
+#include "ticketstate.h"
+
+#include <QJsonDocument>
+#include <QJsonObject>
 
 #include <QElapsedTimer>
 #include <QEventLoopLocker>
@@ -121,6 +125,38 @@ void GitHub::editIssue(const QString &repo, int number, const QStringList &add, 
         return;
     }
     write(args, input, std::move(done));
+}
+
+void GitHub::updateState(const QString &repo, int number, const QJsonObject &fields, const QStringList &add,
+                         const QStringList &remove, Done done) {
+    // The read is a write job too, so nothing of Hoppr's can land between it
+    // and the write it leads to. Its answer puts the edit at the front of
+    // the queue, before the next job starts.
+    write({"issue", "view", QString::number(number), "--repo", repo, "--json", "body"}, {},
+          [this, repo, number, fields, add, remove, done](bool ok, const QByteArray &out, const QString &error) {
+              if (!ok) {
+                  done(false, {}, error);
+                  return;
+              }
+              const QString current = QJsonDocument::fromJson(out).object().value("body").toString();
+              QJsonObject state = TicketState::readState(current);
+              for (auto it = fields.begin(); it != fields.end(); ++it) {
+                  if (it.value().isNull())
+                      state.remove(it.key());
+                  else
+                      state.insert(it.key(), it.value());
+              }
+              const QString body = TicketState::withState(current, state);
+              QStringList args{"issue", "edit", QString::number(number), "--repo", repo};
+              if (!add.isEmpty())
+                  args << "--add-label" << add.join(',');
+              if (!remove.isEmpty())
+                  args << "--remove-label" << remove.join(',');
+              args << "--body-file" << "-";
+              m_writes.prepend({args, body.toUtf8(), [done, body](bool ok, const QByteArray &out, const QString &error) {
+                                    done(ok, ok ? body.toUtf8() : out, error);
+                                }});
+          });
 }
 
 void GitHub::setClosed(const QString &repo, int number, bool closed, Done done) {

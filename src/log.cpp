@@ -9,6 +9,7 @@
 
 Q_LOGGING_CATEGORY(lcGitHub, "hoppr.github", QtInfoMsg)
 Q_LOGGING_CATEGORY(lcBoard, "hoppr.board", QtInfoMsg)
+Q_LOGGING_CATEGORY(lcRemote, "hoppr.remote", QtInfoMsg)
 
 namespace {
 constexpr qint64 maxSize = 1024 * 1024;

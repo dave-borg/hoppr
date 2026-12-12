@@ -2,6 +2,7 @@
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
         <file alias="BoardColumn.qml">BoardColumn.qml</file>
+        <file alias="MachinesDialog.qml">MachinesDialog.qml</file>
         <file alias="ProjectSettings.qml">ProjectSettings.qml</file>
         <file alias="TicketCard.qml">TicketCard.qml</file>
         <file alias="hoppr.svg">../share/hoppr.svg</file>

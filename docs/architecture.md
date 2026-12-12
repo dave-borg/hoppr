@@ -26,15 +26,19 @@ ticket's full state.
 - **`src/backend.*`**: the board. Tickets for the current project, grouped by column (Flow) or
   by label (Plan), filtered by repo and label. Moves are shown at once and written to GitHub
   behind the scenes; if GitHub refuses, the board reloads and says why.
+- **`src/remote.*`**: runs scripts on a machine over ssh, sharing one connection per machine;
+  answers ssh's passphrase prompt from the keyring (`src/keyring.*`).
+- **`src/runners.*`**: the machines, and the check that says whether each can run tickets.
+  See [runners.md](runners.md).
 - **`src/Main.qml` and friends**: layout and keys only.
 
-## The runner (next milestone)
+## Dispatching (next milestone)
 
 The app dispatches. For each project with a queue, it:
 
 1. Takes the top ticket in In Progress.
-2. Over SSH, starts `claude` in a tmux session on the project's machine, in a fresh checkout on
-   the ticket's branch, with the ticket and the project's rules as context.
+2. Claims it, then over ssh starts `claude` in a tmux session on the project's machine, in the
+   ticket's own worktree on its own branch, with the ticket and the project's rules as context.
 3. Claude updates the ticket itself with `hoppr-ticket`, a small script Hoppr installs on the
    runner: `hoppr-ticket progress`, `hoppr-ticket block "question"`,
    `hoppr-ticket review <pr>`. Each call commits and pushes first, then edits the issue with

@@ -19,6 +19,9 @@
 #include "config.h"
 #include "github.h"
 #include "log.h"
+#include "keyring.h"
+#include "remote.h"
+#include "runners.h"
 #include "ticketstate.h"
 #include "theme.h"
 #include "translator.h"
@@ -182,6 +185,8 @@ struct FakeGitHub {
                                   "  'issue list') cat \"$dir/${4//\\//_}.json\" ;;\n"
                                   "  'repo view') if [[ \"$3\" == *missing* ]]; then echo 'GraphQL: Could not resolve to a Repository' >&2; exit 1; fi\n"
                                   "               echo \"{\\\"nameWithOwner\\\":\\\"$3\\\",\\\"hasIssuesEnabled\\\":true}\" ;;\n"
+                                  "  'issue view') if [ -f \"$dir/body-$3\" ]; then python3 -c 'import json,sys; print(json.dumps({\"body\": open(sys.argv[1]).read()}))' \"$dir/body-$3\"; \n"
+                                  "               else python3 -c 'import json,sys; print(json.dumps({\"body\": next(i[\"body\"] for i in json.load(open(sys.argv[1])) if i[\"number\"] == int(sys.argv[2]))}))' \"$dir/${5//\\//_}.json\" \"$3\"; fi ;;\n"
                                   "  'label list') echo '[{\"name\":\"v1\",\"color\":\"e0af68\"}]' ;;\n"
                                   "  'issue edit') if [[ \"$*\" == *'--body-file -'* ]]; then cat > \"$dir/body-$3\"; fi ;;\n"
                                   "esac\n";
@@ -284,7 +289,14 @@ private slots:
         Config config(dir.path() + "/sub/config.json");
         QVERIFY(!config.load());
         config.projects.append({"Alcove", {{"alcove/alcove-api", "api"}}, {{"Releases", {"v1", "v2"}}}, "mini-02"});
-        config.machines.append({"mini-02", "mini-02.lab", "dev", "agent", {}});
+        MachineConfig mini;
+        mini.name = "mini-02";
+        mini.host = "mini-02.lab";
+        mini.user = "dev";
+        mini.port = 2222;
+        mini.keyMode = "file";
+        mini.keyPath = "~/.ssh/id_ed25519";
+        config.machines.append(mini);
         QVERIFY(config.save());
 
         Config again(dir.path() + "/sub/config.json");
@@ -294,6 +306,9 @@ private slots:
         QCOMPARE(again.projects[0].labelSets[0].labels, QStringList({"v1", "v2"}));
         QCOMPARE(again.projects[0].runner, QString("mini-02"));
         QCOMPARE(again.machines[0].host, QString("mini-02.lab"));
+        QCOMPARE(again.machines[0].port, 2222);
+        QCOMPARE(again.machines[0].keyMode, QString("file"));
+        QCOMPARE(again.machines[0].workspace, QString("~/dev/hoppr"));
     }
 
     void tagsDropTheProjectsName() {
@@ -392,6 +407,171 @@ private slots:
         QVERIFY(saved.load());
         QCOMPARE(saved.projects[0].name, QString("Acme Corp"));
         QCOMPARE(saved.projects[0].repos.size(), 1);
+    }
+
+    void sshUsesTheKeyAndOneConnection() {
+        MachineConfig mini;
+        mini.name = "mini-01";
+        mini.host = "192.168.1.73";
+        mini.user = "dev";
+        mini.keyMode = "file";
+        mini.keyPath = "~/.ssh/id_ed25519";
+        const QStringList args = Remote::sshArgs(mini, "/run/ctl");
+        QVERIFY(args.contains(QDir::homePath() + "/.ssh/id_ed25519"));
+        QVERIFY(args.contains("IdentitiesOnly=yes"));
+        QVERIFY(args.contains("ControlPath=/run/ctl/%C"));
+        QVERIFY(args.contains("ControlPersist=600"));
+        // A key file may ask for its passphrase (Hoppr answers), so no batch mode.
+        QVERIFY(!args.contains("BatchMode=yes"));
+        QCOMPARE(args.last(), QString("dev@192.168.1.73"));
+
+        MachineConfig agent;
+        agent.host = "mini-02";
+        agent.port = 2222;
+        const QStringList agentArgs = Remote::sshArgs(agent, "/run/ctl");
+        QVERIFY(agentArgs.contains("BatchMode=yes"));
+        QCOMPARE(agentArgs.mid(0, 2), QStringList({"-p", "2222"}));
+        QVERIFY(!agentArgs.contains("-i"));
+        QCOMPARE(agentArgs.last(), QString("mini-02"));
+
+        // Every script gets Homebrew's folders, which a Mac leaves off for ssh.
+        agent.extraPath = "~/bin:/opt/tools";
+        QCOMPARE(Remote::pathLine(agent),
+                 QString("export PATH=\"$HOME/bin:/opt/tools:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"\n"));
+        QVERIFY(Remote::explain("Host key verification failed.").contains("fingerprint"));
+        QVERIFY(Remote::explain("dev@mini: Permission denied (publickey).").contains("refused the key"));
+    }
+
+    void askpassOnlyAnswersPassphrases() {
+        QTemporaryDir dir;
+        // A fake secret-tool that knows one passphrase.
+        const QString tool = dir.path() + "/secret-tool";
+        QVERIFY(write(tool, "#!/bin/bash\n[ \"$1\" = lookup ] && printf 'hunter2'\n"));
+        QFile::setPermissions(tool, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QCOMPARE(Keyring::lookupNow("/k", tool), QString("hunter2"));
+        // A host-key question or a password prompt is refused outright.
+        QCOMPARE(Remote::askpass("Are you sure you want to continue connecting (yes/no)?"), 1);
+        QCOMPARE(Remote::askpass("dev@mini's password:"), 1);
+    }
+
+    void machineChecksSayHowToFix() {
+        const QVariantList checks = Runners::readChecks(
+            "os|ok|Darwin arm64 15.2\nbrew|ok|4.4.1\ngit|ok|2.47.1\nidentity|ok|Dev\n"
+            "gh|fail|signed-out\ngitauth|fail|missing\nclaude|fail|missing\ntmux|ok|3.5a\n"
+            "disk|warn|8\nworkspace|ok|/Users/dev/dev/hoppr\n");
+        QMap<QString, QVariantMap> byKey;
+        for (const QVariant &c : checks)
+            byKey.insert(c.toMap().value("key").toString(), c.toMap());
+        QCOMPARE(byKey["git"].value("state").toString(), QString("ok"));
+        QCOMPARE(byKey["git"].value("detail").toString(), QString("version 2.47.1"));
+        QCOMPARE(byKey["gh"].value("fix").toString(), QString("gh auth login -h github.com -p https -w"));
+        QCOMPARE(byKey["gitauth"].value("fix").toString(), QString("gh auth setup-git"));
+        QCOMPARE(byKey["claude"].value("fix").toString(), QString("curl -fsSL https://claude.ai/install.sh | bash"));
+        QCOMPARE(byKey["disk"].value("detail").toString(), QString("Only 8 GB free."));
+        QVERIFY(byKey["tmux"].value("fix").toString().isEmpty());
+        QVERIFY(Runners::readChecks("ssh: connect to host mini port 22: Connection refused").isEmpty());
+
+        MachineConfig mini;
+        mini.workspace = "~/dev/hoppr";
+        QVERIFY(Runners::checkScript(mini).startsWith("ws=\"$HOME/dev/hoppr\""));
+    }
+
+    void machinesAreCheckedOverSsh() {
+        QTemporaryDir dir;
+        // A fake ssh that answers the check script as a Mac missing Claude.
+        const QString ssh = dir.path() + "/ssh";
+        QVERIFY(write(ssh, "#!/bin/bash\necho \"$*\" >> \"$(dirname \"$0\")/ssh.log\"\ncat > \"$(dirname \"$0\")/script\"\n"
+                           "printf 'os|ok|Darwin arm64\\ngit|ok|2.47\\nclaude|fail|missing\\n'\n"));
+        QFile::setPermissions(ssh, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const QString tool = dir.path() + "/secret-tool";
+        QVERIFY(write(tool, "#!/bin/bash\necho \"$*\" >> \"$(dirname \"$0\")/keyring.log\"\ncat >> \"$(dirname \"$0\")/stored\"\n"));
+        QFile::setPermissions(tool, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QVERIFY(write(dir.path() + "/id_test", "key"));
+
+        Config config(dir.path() + "/config.json");
+        config.projects.append({"Acme", {{"acme/api", "api"}}, {}, ""});
+        Remote remote(ssh, "/bin/false", dir.path() + "/ctl");
+        Keyring keyring(tool);
+        Runners runners(&config, &remote, &keyring);
+
+        QVERIFY(!runners.saveMachine({{"name", "mini 1"}, {"host", "m"}}, {}, {}).isEmpty());
+        QVERIFY(!runners.saveMachine({{"name", "mini-01"}, {"host", ""}}, {}, {}).isEmpty());
+        QVERIFY(!runners.saveMachine({{"name", "mini-01"}, {"host", "m"}, {"keyMode", "file"}, {"keyPath", dir.path() + "/nope"}}, {}, {}).isEmpty());
+        QVERIFY(!runners.saveMachine({{"name", "mini-01"}, {"host", "m"}, {"workspace", "/tmp/hoppr"}}, {}, {}).isEmpty());
+
+        QCOMPARE(runners.saveMachine({{"name", "mini-01"}, {"host", "192.168.1.73"}, {"keyMode", "file"},
+                                      {"keyPath", dir.path() + "/id_test"}},
+                                     {}, "s3cret"),
+                 QString());
+        QCOMPARE(runners.names(), QStringList({"mini-01"}));
+        // The passphrase went to the keyring on stdin, never to the config.
+        QTRY_VERIFY(QFile::exists(dir.path() + "/stored"));
+        QFile stored(dir.path() + "/stored");
+        QVERIFY(stored.open(QIODevice::ReadOnly));
+        QCOMPARE(stored.readAll(), QByteArray("s3cret"));
+        QFile saved(dir.path() + "/config.json");
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QVERIFY(!saved.readAll().contains("s3cret"));
+
+        // Saving checks it: Claude is missing, so it needs setup.
+        QTRY_COMPARE(runners.machines()[0].toMap().value("summary").toString(), QString("problems"));
+        QFile script(dir.path() + "/script");
+        QVERIFY(script.open(QIODevice::ReadOnly));
+        const QByteArray sent = script.readAll();
+        QVERIFY(sent.startsWith("export PATH="));
+        QVERIFY(sent.contains("claude auth status"));
+
+        // Renaming keeps the projects that ran on it; removing frees them.
+        config.projects[0].runner = "mini-01";
+        QCOMPARE(runners.saveMachine({{"name", "mini-1"}, {"host", "192.168.1.73"}}, "mini-01", {}), QString());
+        QCOMPARE(config.projects[0].runner, QString("mini-1"));
+        QSignalSpy removed(&runners, &Runners::machineRemoved);
+        runners.removeMachine("mini-1");
+        QCOMPARE(removed.size(), 1);
+        QVERIFY(config.projects[0].runner.isEmpty());
+        QVERIFY(runners.machines().isEmpty());
+    }
+
+    void projectsPickTheirRunner() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
+        backend.setProjectRunner("mini-01");
+        QCOMPARE(backend.projects()[0].toMap().value("runner").toString(), QString("mini-01"));
+        Config saved(dir.path() + "/config.json");
+        QVERIFY(saved.load());
+        QCOMPARE(saved.projects[0].runner, QString("mini-01"));
+        QTRY_VERIFY(!backend.loading());
+    }
+
+    void stateWritesKeepWhatOthersWrote() {
+        // The runner wrote progress after the board read the ticket; a queue
+        // move must keep it, and the user's own text.
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
+        QTRY_VERIFY(!backend.loading());
+        QVERIFY(write(gh.path("body-2"), "Edited by hand.\n\n<!-- hoppr:state {\"rank\": 2, \"step\": \"Writing tests\"} -->"));
+
+        backend.moveTicket("acme/api#2", "in-progress", "acme/api#3");
+        QTRY_COMPARE(backend.pendingWrites(), 0);
+        const QStringList calls = gh.calls();
+        const qsizetype view = calls.indexOf("issue view 2 --repo acme/api --json body");
+        QVERIFY(view >= 0);
+        QCOMPARE(calls.value(view + 1), QString("issue edit 2 --repo acme/api --body-file -"));
+        const QString body = gh.body(2);
+        QVERIFY(body.startsWith("Edited by hand."));
+        QCOMPARE(TicketState::readState(body).value("step").toString(), QString("Writing tests"));
+        QCOMPARE(TicketState::readState(body).value("rank").toDouble(), 0.0);
+        QCOMPARE(backend.error(), QString());
     }
 
     void boardReadsGitHub() {
@@ -743,6 +923,9 @@ private slots:
         Config config(dir.path() + "/config.json");
         GitHub github(gh.program());
         Backend backend(&config, &github);
+        Remote remote(dir.path() + "/no-ssh", "/bin/false", dir.path() + "/ctl");
+        Keyring keyring(dir.path() + "/no-secret-tool");
+        Runners runners(&config, &remote, &keyring);
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -753,6 +936,7 @@ private slots:
         engine.rootContext()->setContextProperty("translator", &translator);
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("runners", &runners);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
@@ -810,6 +994,13 @@ private slots:
         QTRY_VERIFY(settings->property("opened").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!settings->property("visible").toBool());
+
+        // M opens the machines, which start empty.
+        auto *machines = window->findChild<QObject *>("machinesDialog");
+        QTest::keyClick(window, Qt::Key_M);
+        QTRY_VERIFY(machines->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!machines->property("visible").toBool());
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');

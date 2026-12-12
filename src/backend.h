@@ -92,6 +92,9 @@ public:
     Q_INVOKABLE void removeRepo(const QString &repo);
     Q_INVOKABLE QString setRepoTag(const QString &repo, const QString &tag);
     Q_INVOKABLE QString renameProject(const QString &name);
+    // The machine the current project's tickets run on; empty for none.
+    Q_INVOKABLE void setProjectRunner(const QString &machine);
+    void reloadProjects();
     Q_INVOKABLE void toggleRepo(const QString &repo);
     // Moves a ticket to a Flow column, before another ticket (or to the end
     // when beforeId is empty). Only In Progress keeps an order you set: it is

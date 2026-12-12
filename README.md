@@ -44,7 +44,8 @@ to the top of the queue.
 | 1–9 | Switch project |
 | P | Switch between Flow and Plan |
 | N | New project |
-| S | Project settings: add or remove repos, change tags, rename |
+| S | Project settings: repos, tags, name, the machine it runs on |
+| M | Runner machines |
 | L | Add a label column to the plan |
 | R | Read GitHub again |
 | ? | Show the shortcuts |
@@ -52,6 +53,10 @@ to the top of the queue.
 
 Hoppr talks to GitHub through the [GitHub CLI](https://cli.github.com), so install it and run
 `gh auth login` first.
+
+Tickets run on machines you reach over ssh, such as a Mac mini. Add them with `M`; Hoppr checks
+each for git, gh, Claude Code and tmux, and gives the command to fix anything missing. Key
+passphrases go to your keyring, never to Hoppr's files. See [docs/runners.md](docs/runners.md).
 
 ## Building
 

@@ -53,6 +53,25 @@ ProjectConfig Config::projectFromJson(const QJsonObject &json) {
     return project;
 }
 
+QJsonObject Config::toJson(const MachineConfig &m) {
+    return {{"name", m.name},         {"host", m.host},       {"user", m.user},
+            {"port", m.port},         {"keyMode", m.keyMode}, {"keyPath", m.keyPath},
+            {"workspace", m.workspace}, {"extraPath", m.extraPath}};
+}
+
+MachineConfig Config::machineFromJson(const QJsonObject &json) {
+    MachineConfig m;
+    m.name = json.value("name").toString();
+    m.host = json.value("host").toString();
+    m.user = json.value("user").toString();
+    m.port = json.value("port").toInt();
+    m.keyMode = json.value("keyMode").toString("agent");
+    m.keyPath = json.value("keyPath").toString();
+    m.workspace = json.value("workspace").toString("~/dev/hoppr");
+    m.extraPath = json.value("extraPath").toString();
+    return m;
+}
+
 bool Config::load() {
     projects.clear();
     machines.clear();
@@ -62,11 +81,8 @@ bool Config::load() {
     const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
     for (const QJsonValue &value : root.value("projects").toArray())
         projects.append(projectFromJson(value.toObject()));
-    for (const QJsonValue &value : root.value("machines").toArray()) {
-        const QJsonObject m = value.toObject();
-        machines.append({m.value("name").toString(), m.value("host").toString(), m.value("user").toString(),
-                         m.value("keyMode").toString("agent"), m.value("keyPath").toString()});
-    }
+    for (const QJsonValue &value : root.value("machines").toArray())
+        machines.append(machineFromJson(value.toObject()));
     return true;
 }
 
@@ -76,8 +92,7 @@ bool Config::save(QString *error) const {
         projectList.append(toJson(project));
     QJsonArray machineList;
     for (const MachineConfig &m : machines)
-        machineList.append(QJsonObject{{"name", m.name}, {"host", m.host}, {"user", m.user},
-                                       {"keyMode", m.keyMode}, {"keyPath", m.keyPath}});
+        machineList.append(toJson(m));
     const QJsonObject root{{"version", 1}, {"projects", projectList}, {"machines", machineList}};
 
     QDir().mkpath(QFileInfo(m_path).absolutePath());
