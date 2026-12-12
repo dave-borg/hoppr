@@ -8,8 +8,9 @@ import QtQuick.Layouts
 Dialog {
     id: root
     anchors.centerIn: Overlay.overlay
-    width: Math.min(720, Overlay.overlay ? Overlay.overlay.width - 40 : 720)
-    height: Math.min(implicitHeight, Overlay.overlay ? Overlay.overlay.height - 40 : 760)
+    width: Math.min(hasRun ? 880 : 720, Overlay.overlay ? Overlay.overlay.width - 40 : 720)
+    // A ticket that has run opens tall, for its activity.
+    height: Math.min(hasRun ? 900 : implicitHeight, Overlay.overlay ? Overlay.overlay.height - 40 : 760)
     modal: true
     focus: true
     padding: 20
@@ -21,6 +22,8 @@ Dialog {
     property string kind: "none"
     property string problem: ""
     readonly property bool blocked: ticket.column === "blocked"
+    readonly property bool hasRun: (ticket.session || "") !== ""
+    property string page: "activity"
 
     function show(id) {
         ticketId = id
@@ -34,7 +37,11 @@ Dialog {
     function refresh() {
         ticket = backend.ticket(ticketId)
         kind = dispatcher.sessionKind(ticketId)
+        if (hasRun)
+            dispatcher.watch(ticketId)
     }
+    onAboutToShow: page = "activity"
+    onClosed: dispatcher.unwatch()
     function columnText(column) {
         switch (column) {
         case "backlog": return qsTr("Backlog")
@@ -44,6 +51,14 @@ Dialog {
         case "in-review": return qsTr("In Review")
         case "done": return qsTr("Done Done")
         default: return ""
+        }
+    }
+    function activityStateText(state) {
+        switch (state) {
+        case "connecting": return qsTr("Connecting…")
+        case "live": return root.ticket.running ? qsTr("Live") : qsTr("Not running")
+        case "empty": return ""
+        default: return state
         }
     }
     function sendAnswer() {
@@ -84,7 +99,7 @@ Dialog {
             id: sessionButton
             objectName: "sessionButton"
             visible: root.kind !== "none"
-            text: root.kind === "watch" ? qsTr("Watch Claude")
+            text: root.kind === "watch" ? qsTr("Open in terminal")
                 : root.kind === "resume" ? qsTr("Open Claude session")
                 : qsTr("Ask Claude about it")
             // The main action, unless the answer is. Not "highlighted":
@@ -256,24 +271,121 @@ Dialog {
             }
         }
 
-        ScrollView {
+        // Activity and the ticket's description, for a ticket that has run.
+        RowLayout {
+            Layout.fillWidth: true
+            visible: root.hasRun
+            spacing: 0
+            Repeater {
+                model: [{ key: "activity", text: qsTr("Activity") }, { key: "ticket", text: qsTr("Ticket") }]
+                delegate: AbstractButton {
+                    id: pageButton
+                    required property var modelData
+                    objectName: "page-" + modelData.key
+                    readonly property bool current: root.page === modelData.key
+                    focusPolicy: Qt.NoFocus
+                    onClicked: root.page = modelData.key
+                    leftPadding: 14
+                    rightPadding: 14
+                    topPadding: 5
+                    bottomPadding: 5
+                    contentItem: Label {
+                        text: pageButton.modelData.text
+                        font.pixelSize: 12
+                        font.bold: pageButton.current
+                        color: pageButton.current ? theme.foreground : Qt.alpha(theme.foreground, 0.6)
+                    }
+                    background: Rectangle {
+                        color: pageButton.current ? Qt.alpha(theme.foreground, 0.12) : "transparent"
+                        border.width: 1
+                        border.color: Qt.alpha(theme.foreground, 0.15)
+                        radius: Math.min(4, theme.radius)
+                    }
+                }
+            }
+            Item { Layout.fillWidth: true }
+            Rectangle {
+                visible: root.page === "activity" && dispatcher.activityState === "live" && root.ticket.running === true
+                implicitWidth: 8
+                implicitHeight: 8
+                radius: 4
+                color: theme.colors.green
+                Layout.rightMargin: 6
+                SequentialAnimation on opacity {
+                    running: parent.visible
+                    loops: Animation.Infinite
+                    NumberAnimation { to: 0.3; duration: 800 }
+                    NumberAnimation { to: 1; duration: 800 }
+                }
+            }
+            Label {
+                visible: root.page === "activity"
+                text: root.activityStateText(dispatcher.activityState)
+                font.pixelSize: 12
+                color: dispatcher.activityState === "live" && root.ticket.running ? theme.colors.green
+                     : ["connecting", "live", "empty"].indexOf(dispatcher.activityState) < 0 ? theme.colors.red
+                     : theme.colors.muted
+                elide: Text.ElideRight
+                Layout.maximumWidth: 420
+            }
+        }
+
+        StackLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.preferredHeight: Math.min(bodyText.implicitHeight, 320)
-            Layout.minimumHeight: 60
-            contentWidth: availableWidth
-            clip: true
-            Label {
-                id: bodyText
-                width: parent.width
-                text: (root.ticket.body || "").trim() !== "" ? root.ticket.body : qsTr("No description.")
-                textFormat: (root.ticket.body || "").trim() !== "" ? Text.MarkdownText : Text.PlainText
-                color: (root.ticket.body || "").trim() !== "" ? theme.foreground : theme.colors.muted
-                wrapMode: Text.Wrap
-                linkColor: theme.accent
-                horizontalAlignment: Text.AlignLeft
-                onLinkActivated: link => Qt.openUrlExternally(link)
+            currentIndex: root.hasRun && root.page === "activity" ? 0 : 1
+
+            // What Claude has done, following along at the bottom unless
+            // scrolled up to read.
+            ListView {
+                id: activityList
+                objectName: "activityList"
+                clip: true
+                spacing: 6
+                model: dispatcher.activity
+                boundsBehavior: Flickable.StopAtBounds
+                property bool following: true
+                onMovementEnded: following = atYEnd
+                onCountChanged: if (following) Qt.callLater(positionViewAtEnd)
+                ScrollBar.vertical: ScrollBar {}
+                delegate: ActivityEntry {
+                    required property var modelData
+                    width: ListView.view.width - 12
+                    entry: modelData
+                }
+                Label {
+                    anchors.centerIn: parent
+                    visible: activityList.count === 0
+                    text: dispatcher.activityState === "connecting" ? qsTr("Reading the run from %1…").arg(root.ticket.runner || qsTr("the machine"))
+                        : dispatcher.activityState === "empty" ? qsTr("Nothing has run on this ticket yet.")
+                        : dispatcher.activityState === "live" ? qsTr("Waiting for Claude…")
+                        : dispatcher.activityState
+                    color: theme.colors.muted
+                    wrapMode: Text.Wrap
+                    width: Math.min(implicitWidth, activityList.width - 40)
+                    horizontalAlignment: Text.AlignHCenter
+                }
             }
+
+                ScrollView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.preferredHeight: Math.min(bodyText.implicitHeight, 320)
+                    Layout.minimumHeight: 60
+                    contentWidth: availableWidth
+                    clip: true
+                    Label {
+                        id: bodyText
+                        width: parent.width
+                        text: (root.ticket.body || "").trim() !== "" ? root.ticket.body : qsTr("No description.")
+                        textFormat: (root.ticket.body || "").trim() !== "" ? Text.MarkdownText : Text.PlainText
+                        color: (root.ticket.body || "").trim() !== "" ? theme.foreground : theme.colors.muted
+                        wrapMode: Text.Wrap
+                        linkColor: theme.accent
+                        horizontalAlignment: Text.AlignLeft
+                        onLinkActivated: link => Qt.openUrlExternally(link)
+                    }
+                }
         }
 
         Label {

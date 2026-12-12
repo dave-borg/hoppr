@@ -3,6 +3,7 @@
 #include <QDateTime>
 #include <QFile>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QUuid>
@@ -64,9 +65,13 @@ Dispatcher::Dispatcher(Config *config, Backend *backend, GitHub *github, Remote 
     connect(m_backend, &Backend::synced, this, &Dispatcher::schedule);
     connect(m_backend, &Backend::queueChanged, this, &Dispatcher::schedule);
     connect(m_backend, &Backend::projectsChanged, this, &Dispatcher::changed);
+    m_activityTimer.setSingleShot(true);
+    m_activityTimer.setInterval(100);
+    connect(&m_activityTimer, &QTimer::timeout, this, &Dispatcher::activityChanged);
 }
 
 Dispatcher::~Dispatcher() {
+    unwatch();
     for (const QPointer<QProcess> &process : std::as_const(m_follow))
         if (process) {
             process->disconnect();
@@ -582,4 +587,161 @@ void Dispatcher::stop(const QString &ticketId) {
     m_backend->block(ticketId, tr("Stopped from Hoppr. Answer to carry on, or move it back to In Progress."));
     updateRunning();
     schedule();
+}
+
+// --- Watching a run -----------------------------------------------------------
+
+namespace {
+
+// The one line that says what a tool call is about.
+QString toolDetail(const QString &name, const QJsonObject &input) {
+    for (const char *key : {"description", "command", "file_path", "path", "pattern", "url", "query", "prompt"}) {
+        const QString value = input.value(QLatin1String(key)).toString().trimmed();
+        if (!value.isEmpty())
+            return value.section('\n', 0, 0).left(200);
+    }
+    if (name == "TodoWrite") {
+        const QJsonArray todos = input.value("todos").toArray();
+        for (const QJsonValue &todo : todos)
+            if (todo.toObject().value("status").toString() == "in_progress")
+                return todo.toObject().value("content").toString();
+    }
+    return {};
+}
+
+// hoppr-ticket's own reports, picked out of the shell commands that make them.
+QVariantMap hopprReport(const QString &command) {
+    static const QRegularExpression report(R"(hoppr-ticket\s+(progress|block|review)\s*(?:["']([^"']*)["'])?)");
+    const QRegularExpressionMatch m = report.match(command);
+    if (!m.hasMatch())
+        return {};
+    const QString verb = m.captured(1);
+    const QString text = m.captured(2);
+    if (verb == "progress")
+        return {{"kind", "progress"}, {"text", text}, {"detail", QString()}};
+    if (verb == "block")
+        return {{"kind", "progress"}, {"text", Dispatcher::tr("Asked you: %1").arg(text)}, {"detail", QString()}};
+    return {{"kind", "progress"}, {"text", Dispatcher::tr("Sent for review")}, {"detail", QString()}};
+}
+
+}  // namespace
+
+QVariantList Dispatcher::readActivity(const QByteArray &line) {
+    const QJsonObject item = QJsonDocument::fromJson(line).object();
+    const QString type = item.value("type").toString();
+    QVariantList entries;
+    auto add = [&](const QString &kind, const QString &text, const QString &detail = {}) {
+        entries.append(QVariantMap{{"kind", kind}, {"text", text}, {"detail", detail}});
+    };
+    if (type == "system" && item.value("subtype").toString() == "init") {
+        add("note", tr("Claude started"), item.value("model").toString());
+    } else if (type == "assistant") {
+        for (const QJsonValue &value : item.value("message").toObject().value("content").toArray()) {
+            const QJsonObject part = value.toObject();
+            const QString kind = part.value("type").toString();
+            if (kind == "text" && !part.value("text").toString().trimmed().isEmpty()) {
+                add("text", part.value("text").toString().trimmed());
+            } else if (kind == "tool_use") {
+                const QString name = part.value("name").toString();
+                const QJsonObject input = part.value("input").toObject();
+                const QVariantMap report = hopprReport(input.value("command").toString());
+                if (!report.isEmpty())
+                    entries.append(report);
+                else
+                    add("tool", name, toolDetail(name, input));
+            }
+        }
+    } else if (type == "user") {
+        // Only a tool's failure is worth a line; its output is the tool's.
+        for (const QJsonValue &value : item.value("message").toObject().value("content").toArray()) {
+            const QJsonObject part = value.toObject();
+            if (part.value("type").toString() != "tool_result" || !part.value("is_error").toBool())
+                continue;
+            QJsonValue content = part.value("content");
+            QString text = content.isString() ? content.toString()
+                                              : content.toArray().first().toObject().value("text").toString();
+            add("error", text.trimmed().section('\n', 0, 2).left(300));
+        }
+    } else if (type == "result") {
+        const double cost = item.value("total_cost_usd").toDouble();
+        const int minutes = qRound(item.value("duration_ms").toDouble() / 60000.0);
+        QString detail = tr("%n turns", "", item.value("num_turns").toInt());
+        if (minutes > 0)
+            detail += " · " + tr("%n min", "", minutes);
+        if (cost > 0)
+            detail += " · $" + QString::number(cost, 'f', 2);
+        const bool failed = item.value("is_error").toBool();
+        entries.append(QVariantMap{{"kind", "result"},
+                                   {"text", failed ? tr("Claude stopped with an error") : tr("Claude finished")},
+                                   {"detail", detail},
+                                   {"failed", failed}});
+    }
+    return entries;
+}
+
+void Dispatcher::watch(const QString &ticketId) {
+    if (ticketId == m_watching && m_watch)
+        return;
+    unwatch();
+    int index = -1;
+    Ticket t;
+    if (!findTicket(ticketId, &index, &t))
+        return;
+    const ProjectConfig project = m_config->projects[index];
+    const MachineConfig *machine = machineFor(project);
+    m_watching = ticketId;
+    m_activity.clear();
+    if (!machine || t.state.value("session").toString().isEmpty()) {
+        m_activityState = "empty";
+        emit activityChanged();
+        return;
+    }
+    m_activityState = "connecting";
+    emit activityChanged();
+    const QString file = QString("\"$ws/logs/%1/%2-%3.jsonl\"").arg(slug(project.name, 20), slug(tagOf(project, t.repo), 20)).arg(t.number);
+    // The log so far, then each line as Claude writes it. A marker says when
+    // the history is in, and when there's no log at all yet.
+    const QString script = workspaceLine(*machine) + "f=" + file + "\n"
+                           + "if [ ! -f \"$f\" ]; then echo hoppr:none; exit 0; fi\n"
+                           + "tail -n 400 \"$f\"\necho hoppr:live\nexec tail -n 0 -F \"$f\" 2>/dev/null\n";
+    const QString watching = ticketId;
+    m_watch = m_remote->stream(
+        *machine, script,
+        [this, watching](const QByteArray &line) {
+            if (m_watching != watching)
+                return;
+            if (line == "hoppr:live" || line == "hoppr:none") {
+                m_activityState = line == "hoppr:live" ? "live" : "empty";
+                emit activityChanged();
+                return;
+            }
+            const QVariantList entries = readActivity(line);
+            if (entries.isEmpty())
+                return;
+            m_activity.append(entries);
+            // Long runs keep the most recent part.
+            if (m_activity.size() > 600)
+                m_activity.remove(0, m_activity.size() - 600);
+            m_activityTimer.start();
+        },
+        [this, watching](const QString &error) {
+            if (m_watching != watching)
+                return;
+            m_watch.clear();
+            if (!error.isEmpty() || m_activityState == "connecting") {
+                m_activityState = error.isEmpty() ? QString("empty") : error;
+                emit activityChanged();
+            }
+        });
+}
+
+void Dispatcher::unwatch() {
+    m_watching.clear();
+    if (m_watch) {
+        m_watch->disconnect();
+        m_watch->kill();
+        m_watch->waitForFinished(1000);
+        m_watch->deleteLater();
+    }
+    m_watch.clear();
 }

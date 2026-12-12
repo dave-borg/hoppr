@@ -763,6 +763,84 @@ private slots:
         sh("tmux kill-server 2>/dev/null; true", env);
     }
 
+    void runsReadAsActivity() {
+        auto one = [](const char *json) { return Dispatcher::readActivity(QByteArray(json)); };
+        QVariantList e = one("{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-opus-5-5\"}");
+        QCOMPARE(e.size(), 1);
+        QCOMPARE(e[0].toMap().value("kind").toString(), QString("note"));
+        QCOMPARE(e[0].toMap().value("detail").toString(), QString("claude-opus-5-5"));
+
+        e = one("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Reading the handler.\"}, {\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/api.ts\"}}, {\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"hoppr-ticket progress \\\"Writing tests\\\" --checks 2/5\"}}, {\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"hoppr-ticket block 'CSV or JSON?'\"}}]}}");
+        QCOMPARE(e.size(), 4);
+        QCOMPARE(e[0].toMap().value("text").toString(), QString("Reading the handler."));
+        QCOMPARE(e[1].toMap().value("kind").toString(), QString("tool"));
+        QCOMPARE(e[1].toMap().value("detail").toString(), QString("src/api.ts"));
+        QCOMPARE(e[2].toMap().value("kind").toString(), QString("progress"));
+        QCOMPARE(e[2].toMap().value("text").toString(), QString("Writing tests"));
+        QCOMPARE(e[3].toMap().value("text").toString(), QString("Asked you: CSV or JSON?"));
+
+        e = one("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"is_error\":true,\"content\":\"npm ERR! test failed\\nmore\"}, {\"type\":\"tool_result\",\"content\":\"fine\"}]}}");
+        QCOMPARE(e.size(), 1);
+        QCOMPARE(e[0].toMap().value("kind").toString(), QString("error"));
+        QVERIFY(e[0].toMap().value("text").toString().startsWith("npm ERR! test failed"));
+
+        e = one("{\"type\":\"result\",\"subtype\":\"success\",\"num_turns\":12,\"duration_ms\":300000,\"total_cost_usd\":1.234}");
+        QCOMPARE(e[0].toMap().value("text").toString(), QString("Claude finished"));
+        QCOMPARE(e[0].toMap().value("detail").toString(), QString("12 turns · 5 min · $1.23"));
+        QVERIFY(one("not json").isEmpty());
+        QVERIFY(one("{\"type\":\"stream_event\"}").isEmpty());
+    }
+
+    void watchingFollowsTheRunLog() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        QJsonArray issues = sampleIssues();
+        issues[2] = issue(3, "Queued first", {"hoppr:in-progress"},
+                          "<!-- hoppr:state {\"rank\": 1, \"session\": \"abc\", \"runner\": \"mini\"} -->");
+        gh.issues("acme/api", issues);
+        // A machine whose run log has two lines, then one more as it goes.
+        const QString ssh = dir.path() + "/ssh";
+        QVERIFY(write(ssh, "#!/bin/bash\nscript=$(cat)\necho \"$script\" > \"$(dirname \"$0\")/watch-script\"\n"
+                           "case \"$script\" in\n"
+                           "  *'logs/acme/api-3.jsonl'*)\n"
+                           "    echo '{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"m\"}'\n"
+                           "    echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hello.\"}]}}'\n"
+                           "    echo hoppr:live; sleep 0.3\n"
+                           "    echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"a.ts\"}}]}}'\n"
+                           "    exec sleep 30 ;;\n"
+                           "  *) echo hoppr:none ;;\n"
+                           "esac\n"));
+        QFile::setPermissions(ssh, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
+        Remote remote(ssh, "/bin/false", dir.path() + "/ctl");
+        Dispatcher dispatcher(&config, &backend, &github, &remote);
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
+        QTRY_VERIFY(!backend.loading());
+        MachineConfig mini;
+        mini.name = "mini";
+        mini.host = "mini.local";
+        config.machines.append(mini);
+        backend.setProjectRunner("mini");
+
+        // A ticket that has never run has nothing to show, and asks nothing.
+        dispatcher.watch("acme/api#1");
+        QCOMPARE(dispatcher.activityState(), QString("empty"));
+        QVERIFY(!QFile::exists(dir.path() + "/watch-script"));
+
+        dispatcher.watch("acme/api#3");
+        QCOMPARE(dispatcher.activityState(), QString("connecting"));
+        QTRY_COMPARE(dispatcher.activityState(), QString("live"));
+        QTRY_COMPARE(dispatcher.activity().size(), 3);
+        QCOMPARE(dispatcher.activity()[1].toMap().value("text").toString(), QString("Hello."));
+        QCOMPARE(dispatcher.activity()[2].toMap().value("detail").toString(), QString("a.ts"));
+        dispatcher.unwatch();
+        QFile script(dir.path() + "/watch-script");
+        QVERIFY(script.open(QIODevice::ReadOnly));
+        QVERIFY(script.readAll().contains("tail -n 0 -F"));
+    }
+
     void queueRunsOneTicketAtATime() {
         QTemporaryDir dir;
         FakeGitHub gh;

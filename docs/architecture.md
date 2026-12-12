@@ -76,9 +76,15 @@ same session (`claude --resume`) with the answer as its next message, so it keep
 it knew. Moving a Blocked ticket back to In Progress by hand does the same without an answer:
 Claude is told to read the issue's comments.
 
-**Sessions.** Clicking a ticket offers its Claude session, in your terminal over ssh:
+**Activity.** Clicking a ticket that has run shows what Claude has done on it, live while it
+runs: what it says, each tool it uses and what for, its progress reports, failures, and how
+each run ended. It is the run's log on the machine (`logs/<project>/<tag>-<number>.jsonl`, every
+run of the ticket in one file), followed over ssh while the ticket is on screen and turned into
+lines a person reads.
 
-- **Watch Claude** for the running ticket: attaches to its tmux session.
+**Sessions.** Clicking a ticket also offers its Claude session, in your terminal over ssh:
+
+- **Open in terminal** for the running ticket: attaches to its tmux session.
 - **Open Claude session** for a ticket that has run: `claude --resume` in its worktree, to
   talk it through or take over.
 - **Ask Claude about it** for any other ticket: a new Claude in Hoppr's clone of the repo,

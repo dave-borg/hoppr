@@ -56,8 +56,8 @@ Hoppr talks to GitHub through the [GitHub CLI](https://cli.github.com), so insta
 `gh auth login` first.
 
 Press **Run queue** (`Space`) and Hoppr works through In Progress from the top, one ticket at a
-time, on the project's machine. Click a ticket to answer Claude's question, watch Claude work,
-or open a Claude session about it. How it works: [docs/architecture.md](docs/architecture.md#dispatching).
+time, on the project's machine. Click a ticket to answer Claude's question, follow what Claude is
+doing as it works, or open a Claude session about it. How it works: [docs/architecture.md](docs/architecture.md#dispatching).
 
 Tickets run on machines you reach over ssh, such as a Mac mini. Add them with `M`; Hoppr checks
 each for git, gh, Claude Code and tmux, and gives the command to fix anything missing. Key

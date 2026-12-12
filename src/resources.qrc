@@ -4,6 +4,7 @@
         <file alias="BoardColumn.qml">BoardColumn.qml</file>
         <file alias="MachinesDialog.qml">MachinesDialog.qml</file>
         <file alias="TicketDialog.qml">TicketDialog.qml</file>
+        <file alias="ActivityEntry.qml">ActivityEntry.qml</file>
         <file alias="runner/hoppr-ticket">runner/hoppr-ticket</file>
         <file alias="runner/hoppr-run">runner/hoppr-run</file>
         <file alias="ProjectSettings.qml">ProjectSettings.qml</file>

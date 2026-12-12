@@ -169,6 +169,7 @@ QVariantMap Backend::toVariant(const Ticket &t, int queuePosition) const {
             {"queuePosition", queuePosition},
             {"running", m_running.contains(t.id)},
             {"session", t.state.value("session").toString()},
+            {"runner", t.state.value("runner").toString()},
             {"pr", t.state.value("pr").toString()},
             {"body", withoutState(t.body)},
             {"question", t.state.value("question").toString()},

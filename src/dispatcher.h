@@ -29,6 +29,12 @@ class Dispatcher : public QObject {
     // title, detail, machine}. state is paused, no-machine, unreachable,
     // starting, running, idle (nothing queued) or waiting (only Blocked left).
     Q_PROPERTY(QVariantList projects READ projects NOTIFY changed)
+    // What Claude has done on the ticket being watched, oldest first: each
+    // entry is {kind, text, detail}. kind is note, text, tool, progress,
+    // error or result.
+    Q_PROPERTY(QVariantList activity READ activity NOTIFY activityChanged)
+    // connecting, live, empty (no run yet), or the reason it can't be read.
+    Q_PROPERTY(QString activityState READ activityState NOTIFY activityChanged)
 
 public:
     Dispatcher(Config *config, Backend *backend, GitHub *github, Remote *remote, QObject *parent = nullptr);
@@ -44,6 +50,15 @@ public:
     Q_INVOKABLE QString sessionKind(const QString &ticketId) const;
     // Stops Claude on a running ticket and puts it in Blocked.
     Q_INVOKABLE void stop(const QString &ticketId);
+    // Follows a ticket's run log on its machine, from the last few hundred
+    // events, until unwatch. One ticket at a time: the one on screen.
+    Q_INVOKABLE void watch(const QString &ticketId);
+    Q_INVOKABLE void unwatch();
+    QVariantList activity() const { return m_activity; }
+    QString activityState() const { return m_activityState; }
+    // The entries one line of Claude's stream-json output stands for. Pure,
+    // for tests.
+    static QVariantList readActivity(const QByteArray &line);
 
     // Everything a run needs to know, worked out from the ticket.
     struct Plan {
@@ -65,6 +80,7 @@ public:
 
 signals:
     void changed();
+    void activityChanged();
 
 private:
     struct Status {
@@ -95,4 +111,9 @@ private:
     QSet<QString> m_busy;                       // projects with a check or start under way
     QHash<QString, QSet<QString>> m_live;       // tmux sessions alive, by machine
     QHash<QString, QPointer<QProcess>> m_follow;  // events.log followers, by machine
+    QPointer<QProcess> m_watch;
+    QString m_watching;
+    QVariantList m_activity;
+    QString m_activityState;
+    QTimer m_activityTimer;  // gathers a burst of lines into one update
 };
