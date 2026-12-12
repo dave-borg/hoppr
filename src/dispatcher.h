@@ -46,6 +46,12 @@ public:
     // Opens the ticket's Claude session in a terminal: the running one, the
     // one that stopped (resumed), or a new one to ask about the ticket.
     Q_INVOKABLE QString openSession(const QString &ticketId);
+    // A Claude session about a whole column, to talk through questions like
+    // "what should I do first?": the tickets as the board shows them, in
+    // order, with checkouts of their repos to read. Problems show on the
+    // board.
+    Q_INVOKABLE void openColumnSession(const QString &title, const QString &hint, bool ordered,
+                                       const QStringList &ticketIds);
     // What opening the session would do: watch, resume, ask, or none.
     Q_INVOKABLE QString sessionKind(const QString &ticketId) const;
     // Stops Claude on a running ticket and puts it in Blocked.
@@ -77,6 +83,13 @@ public:
     static QString askPrompt(const Plan &plan);
     static QString startScript(const Plan &plan, const MachineConfig &machine);
     static QString askScript(const Plan &plan, const MachineConfig &machine);
+    struct Column {
+        QString project, title, hint, folder;
+        bool ordered = false;
+        QList<Ticket> tickets;
+    };
+    static QString columnPrompt(const Column &column);
+    static QString columnScript(const Column &column, const MachineConfig &machine);
 
 signals:
     void changed();

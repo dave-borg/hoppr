@@ -7,5 +7,7 @@
   "Ready": "Klar",
   "Blocked": "Blokeret",
   "New project": "Nyt projekt",
-  "Project name": "Projektnavn"
+  "Project name": "Projektnavn",
+  "Ask": "Spørg",
+  "Talk these tickets through with Claude": "Gennemgå disse opgaver med Claude"
 }

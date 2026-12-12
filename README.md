@@ -36,6 +36,8 @@ to the top of the queue.
   the app.
 - **Labels are the plan.** A second view lays out tickets by GitHub labels you choose
   (`v1`, `v2`, `launch`…), so you plan by dragging, not by naming conventions.
+- **Talk a column through.** Every column has an **Ask** button that opens Claude with the
+  tickets it shows, for questions like "what should I do first?".
 
 ## Shortcuts
 

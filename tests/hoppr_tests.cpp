@@ -644,6 +644,64 @@ private slots:
         QCOMPARE(backend.error(), QString());
     }
 
+    void columnSessionsKnowTheColumn() {
+        Dispatcher::Column column;
+        column.project = "Acme";
+        column.title = "In Progress";
+        column.hint = "the queue: top runs next";
+        column.folder = "acme-in-progress";
+        column.ordered = true;
+        Ticket first;
+        first.repo = "acme/api";
+        first.number = 7;
+        first.title = "Add export";
+        first.labels = {"v1"};
+        first.body = "Export as CSV.\n\n<!-- hoppr:state {\"rank\": 1} -->";
+        Ticket second;
+        second.repo = "acme/web";
+        second.number = 3;
+        second.title = "Show the export";
+        second.state = QJsonObject{{"question", "Which button?"}};
+        second.body = QString(5000, 'x');
+        column.tickets = {first, second};
+
+        const QString prompt = Dispatcher::columnPrompt(column);
+        QVERIFY(prompt.contains("In Progress column of my Acme project with you (the queue: top runs next)"));
+        QVERIFY(prompt.contains("2 tickets"));
+        QVERIFY(prompt.contains("the top one runs next"));
+        QVERIFY(prompt.indexOf("## 1. acme/api#7: Add export") < prompt.indexOf("## 2. acme/web#3: Show the export"));
+        QVERIFY(prompt.contains("Labels: v1"));
+        QVERIFY(prompt.contains("Waiting on my answer to: Which button?"));
+        QVERIFY(prompt.contains("Export as CSV."));
+        QVERIFY(!prompt.contains("\"rank\""));
+        QVERIFY(prompt.contains("[…cut short]"));
+        QVERIFY(prompt.contains("`acme/api/`, `acme/web/`"));
+
+        MachineConfig mini;
+        mini.name = "mini";
+        mini.workspace = "~/dev/hoppr";
+        const QString script = Dispatcher::columnScript(column, mini);
+        QCOMPARE(script.count("gh repo clone"), 2);
+        QVERIFY(script.contains("dir=\"$ws/repos/acme/web\""));
+        QVERIFY(script.contains("merge -q --ff-only"));
+        QVERIFY(script.contains("\"$ws/prompts/column/acme-in-progress.md\""));
+    }
+
+    void columnSessionsNeedAMachine() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
+        Remote remote("ssh");
+        Dispatcher dispatcher(&config, &backend, &github, &remote);
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
+        QTRY_VERIFY(!backend.loading());
+        dispatcher.openColumnSession("Ready", "specced", false, {"acme/api#1"});
+        QVERIFY(backend.error().contains("Pick a machine for Acme"));
+    }
+
     void runsAreNamedAndToldWhatToDo() {
         QCOMPARE(Dispatcher::slug("Fix: the Login page!"), QString("fix-the-login-page"));
         QCOMPARE(Dispatcher::sessionName("Alcove", "api", 219), QString("hoppr-alcove-api-219"));

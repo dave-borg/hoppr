@@ -511,6 +511,7 @@ ApplicationWindow {
                                     tickets: modelData.tickets
                                     dragLayer: win.cardLayer
                                     onDropped: (ticketId, fromLabel, beforeId) => backend.moveTicket(ticketId, modelData.key, beforeId)
+                                    onAskRequested: dispatcher.openColumnSession(title, hint, ordered, tickets.map(t => t.id))
                                 }
                             }
                         }
@@ -548,7 +549,10 @@ ApplicationWindow {
                                     height: planScroll.height
                                     chip: modelData.label !== ""
                                     title: modelData.label !== "" ? modelData.label : qsTr("Not planned")
-                                    hint: qsTr("no label from this set")
+                                    // Shown only on "Not planned"; a label column's hint tells
+                                    // Claude what the column is when asked about it.
+                                    hint: modelData.label !== "" ? qsTr("tickets labelled %1").arg(modelData.label)
+                                                                 : qsTr("no label from this set")
                                     titleColor: modelData.label !== "" ? modelData.color : Qt.alpha(theme.foreground, 0.7)
                                     done: modelData.done
                                     total: modelData.total
@@ -559,6 +563,7 @@ ApplicationWindow {
                                     dragLayer: win.cardLayer
                                     onDropped: (ticketId, fromLabel, beforeId) => backend.planMove(ticketId, fromLabel, modelData.label)
                                     onRemoveRequested: backend.removePlanColumn(modelData.label)
+                                    onAskRequested: dispatcher.openColumnSession(title, hint, false, tickets.map(t => t.id))
                                 }
                             }
                         }

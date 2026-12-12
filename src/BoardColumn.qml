@@ -23,6 +23,8 @@ Rectangle {
 
     signal dropped(string ticketId, string fromLabel, string beforeId)
     signal removeRequested()
+    // Talk the column through with Claude.
+    signal askRequested()
 
     color: drop.containsDrag ? Qt.alpha(theme.accent, 0.06) : Qt.alpha(theme.foreground, 0.025)
     radius: Math.min(8, theme.radius)
@@ -85,6 +87,32 @@ Rectangle {
                 color: theme.colors.muted
             }
             Item { Layout.fillWidth: true }
+            AbstractButton {
+                id: askButton
+                objectName: "askButton"
+                visible: root.tickets.length > 0
+                focusPolicy: Qt.NoFocus
+                leftPadding: 7
+                rightPadding: 7
+                topPadding: 2
+                bottomPadding: 2
+                text: qsTr("Ask")
+                onClicked: root.askRequested()
+                ToolTip.visible: hovered
+                ToolTip.delay: 400
+                ToolTip.text: qsTr("Talk these tickets through with Claude")
+                contentItem: Label {
+                    text: askButton.text
+                    font.pixelSize: 11
+                    color: askButton.hovered ? theme.accent : theme.colors.muted
+                }
+                background: Rectangle {
+                    radius: Math.min(4, theme.radius)
+                    color: "transparent"
+                    border.width: 1
+                    border.color: askButton.hovered ? Qt.alpha(theme.accent, 0.6) : Qt.alpha(theme.foreground, 0.15)
+                }
+            }
             ToolButton {
                 visible: root.removable
                 text: "×"

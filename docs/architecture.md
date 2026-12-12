@@ -42,6 +42,17 @@ ticket's full state.
   See [runners.md](runners.md).
 - **`src/Main.qml` and friends**: layout and keys only.
 
+## Asking about a column
+
+Each column's **Ask** button opens Claude on the project's machine about the tickets that
+column shows, in the board's order and with its filters: for questions like "what should I do
+first?". Hoppr fetches each of their repos (cloning any it lacks), fast-forwards the clean
+checkout on the default branch, and starts Claude in `$ws/repos` with a prompt listing the
+tickets: labels, Claude's open question or last step, the pull request, and the description,
+each cut to a share of a fixed budget so a long backlog stays a sensible size. Claude can
+comment, relabel or rewrite tickets when you agree, keeping the state block, and leaves the
+`hoppr:` column labels alone unless asked.
+
 ## Dispatching
 
 `src/dispatcher.*` runs each project's queue. **Run queue** (`Space`) turns it on for the

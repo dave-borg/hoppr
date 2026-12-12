@@ -247,6 +247,111 @@ QString Dispatcher::askScript(const Plan &p, const MachineConfig &machine) {
     return script;
 }
 
+QString Dispatcher::columnPrompt(const Column &c) {
+    QStringList repos;
+    for (const Ticket &t : c.tickets)
+        if (!repos.contains(t.repo))
+            repos << t.repo;
+    QString text = QString("I'd like to think through the %1 column of my %2 project with you (%3). It holds %4, "
+                           "as my board shows them%5.\n\n")
+                       .arg(c.title, c.project, c.hint.isEmpty() ? QString("a set of tickets") : c.hint)
+                       .arg(c.tickets.size() == 1 ? QString("1 ticket") : QString("%1 tickets").arg(c.tickets.size()))
+                       .arg(c.ordered ? QString(", in queue order: the top one runs next") : QString());
+    text += "You're in a folder holding checkouts of their repos on the default branch, one folder per repo ("
+            + QStringList(repos).replaceInStrings(QRegularExpression("^(.*)$"), "`\\1/`").join(", ")
+            + "), to read the code. Don't commit anything here.\n\n# The tickets\n";
+    // A whole column can be a long backlog: each description gets a share
+    // of a fixed budget, so the first message stays a sensible size.
+    const int share = std::clamp(40000 / int(std::max<qsizetype>(1, c.tickets.size())), 300, 3000);
+    int index = 0;
+    for (const Ticket &t : c.tickets) {
+        text += QString("\n## %1. %2#%3: %4\n").arg(++index).arg(t.repo).arg(t.number).arg(t.title);
+        QStringList facts;
+        if (!t.labels.isEmpty())
+            facts << "Labels: " + t.labels.join(", ");
+        if (!t.state.value("question").toString().isEmpty())
+            facts << "Waiting on my answer to: " + t.state.value("question").toString().simplified().left(400);
+        else if (!t.state.value("step").toString().isEmpty())
+            facts << "Last step: " + t.state.value("step").toString();
+        if (!t.state.value("pr").toString().isEmpty())
+            facts << "Pull request: " + t.state.value("pr").toString();
+        if (!facts.isEmpty())
+            text += facts.join("\n") + "\n";
+        QString body = TicketState::withoutState(t.body).trimmed();
+        if (body.isEmpty())
+            body = "(No description.)";
+        else if (body.size() > share)
+            body = body.left(share).trimmed() + " […cut short]";
+        text += "\n" + body + "\n";
+    }
+    text += QString(R"(
+# What to do
+
+Start with a short overview: what's here, which tickets depend on or overlap each other, and which look unclear or too big. Then help me with what I ask, such as what to do first. For a ticket's full description and comments, use `gh issue view <number> --repo <repo> --comments`.
+
+When we agree on a change to a ticket, make it on GitHub: a comment with `gh issue comment`, labels with `gh issue edit --add-label` or `--remove-label`, or a new description with `gh issue edit --body-file`. A description ends with a hidden `<!-- hoppr:state … -->` block: keep it exactly as it is. Don't add or remove the `hoppr:` labels (they're the board's columns) unless I ask.
+)");
+    return text;
+}
+
+QString Dispatcher::columnScript(const Column &c, const MachineConfig &machine) {
+    QString script = "set -e\n" + workspaceLine(machine);
+    QStringList repos;
+    for (const Ticket &t : c.tickets)
+        if (!repos.contains(t.repo))
+            repos << t.repo;
+    for (const QString &repo : std::as_const(repos)) {
+        script += "repo=" + quoted(repo) + "\n";
+        script += "dir=\"$ws/repos/" + repo + "\"\n";
+        script += cloneLines();
+        // Up to date, so Claude reads today's code. Only ever a fast-forward
+        // of a clean checkout: Hoppr's work happens in worktrees, not here.
+        script += "if [ -z \"$(git -C \"$dir\" status --porcelain)\" ]; then git -C \"$dir\" checkout -q \"$base\" "
+                  "2>/dev/null && git -C \"$dir\" merge -q --ff-only \"origin/$base\" 2>/dev/null || true; fi\n";
+    }
+    script += "mkdir -p \"$ws/prompts/column\"\n";
+    script += writeFile("\"$ws/prompts/column/" + c.folder + ".md\"", columnPrompt(c));
+    return script;
+}
+
+void Dispatcher::openColumnSession(const QString &title, const QString &hint, bool ordered,
+                                   const QStringList &ticketIds) {
+    const int index = m_backend->currentProject();
+    if (index < 0 || index >= m_config->projects.size())
+        return;
+    const ProjectConfig project = m_config->projects[index];
+    const MachineConfig *found = machineFor(project);
+    if (!found) {
+        m_backend->showError(tr("Pick a machine for %1 first, in its settings (S).").arg(project.name));
+        return;
+    }
+    Column column{project.name, title, hint, slug(project.name, 20) + "-" + slug(title, 30), ordered, {}};
+    for (const QString &id : ticketIds) {
+        int p = -1;
+        Ticket t;
+        if (findTicket(id, &p, &t))
+            column.tickets << t;
+    }
+    if (column.tickets.isEmpty()) {
+        m_backend->showError(tr("There are no tickets in %1 to talk about.").arg(title));
+        return;
+    }
+    const MachineConfig machine = *found;
+    QString base = workspaceLine(machine).trimmed().mid(3);  // "$HOME/..."
+    base.chop(1);
+    qCInfo(lcRemote).noquote() << "session column" << project.name << title << "-" << column.tickets.size() << "tickets";
+    m_remote->run(machine, columnScript(column, machine),
+                  [this, machine, base, folder = column.folder](bool ok, const QByteArray &, const QString &error) {
+                      if (!ok) {
+                          m_backend->showError(tr("Couldn't open a session on %1: %2").arg(machine.name, error));
+                          return;
+                      }
+                      m_remote->openTerminal(machine, "cd " + base + "/repos\" && claude \"$(cat " + base
+                                                          + "/prompts/column/" + folder + ".md\")\"");
+                  },
+                  300000);
+}
+
 // --- Running the queues ----------------------------------------------------
 
 QVariantList Dispatcher::projects() const {
