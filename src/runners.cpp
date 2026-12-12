@@ -247,6 +247,44 @@ else
 fi
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then say python ok "$(python3 -V 2>&1 | awk '{print $2}')"; else say python fail missing; fi
 if command -v tmux >/dev/null 2>&1; then say tmux ok "$(tmux -V | awk '{print $2}')"; else say tmux fail missing; fi
+# Mobile development: warn only, since most projects do not build iOS or Android apps.
+if [ "$os" = Darwin ]; then
+  xc=""
+  dev=$(xcode-select -p 2>/dev/null)
+  case "$dev" in
+    *.app/*)
+      v=$(xcodebuild -version 2>/dev/null | head -1 | awk '{print $2}')
+      if [ -n "$v" ] && xcodebuild -checkFirstLaunchStatus >/dev/null 2>&1; then say xcode ok "$v"; xc=1; else say xcode warn setup; fi ;;
+    *)
+      if ls -d /Applications/Xcode*.app >/dev/null 2>&1; then say xcode warn selected; else say xcode warn missing; fi ;;
+  esac
+  if [ -n "$xc" ]; then
+    ios=$(xcrun simctl list runtimes 2>/dev/null | grep '^iOS' | tail -1 | awk '{print $2}')
+    if [ -n "$ios" ]; then say simulator ok "$ios"; else say simulator warn missing; fi
+  fi
+  if command -v pod >/dev/null 2>&1; then say cocoapods ok "$(pod --version 2>/dev/null)"; else say cocoapods warn missing; fi
+  studio="/Applications/Android Studio.app"
+  jbr="$studio/Contents/jbr/Contents/Home/bin/java"
+  sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+else
+  studio=""
+  for p in /opt/android-studio /usr/local/android-studio "$HOME/android-studio" /snap/android-studio/current/android-studio; do
+    [ -d "$p" ] && studio="$p" && break
+  done
+  jbr="$studio/jbr/bin/java"
+  sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+fi
+if [ -n "$studio" ] && [ -d "$studio" ]; then say studio ok ""; else say studio warn missing; fi
+if [ -x "$sdk/platform-tools/adb" ]; then
+  if ls "$sdk"/cmdline-tools/*/bin/sdkmanager >/dev/null 2>&1; then say androidsdk ok "$sdk"; else say androidsdk warn cmdline-tools; fi
+else
+  say androidsdk warn missing
+fi
+# The version is the third word of java -version, once the double quotes around it (octal
+# 042) are gone. Nothing in this script may hold a lone quote: the catalog test reads it.
+if java -version >/dev/null 2>&1; then say jdk ok "$(java -version 2>&1 | head -1 | tr -d '\042' | awk '{print $3}')"
+elif [ -x "$jbr" ]; then say jdk ok "$("$jbr" -version 2>&1 | head -1 | tr -d '\042' | awk '{print $3}'), from Android Studio"
+else say jdk warn missing; fi
 if mkdir -p "$ws" 2>/dev/null && [ -w "$ws" ]; then
   free=$(df -Pk "$ws" | awk 'NR==2 {print $4}')
   gb=$((free / 1048576))
@@ -312,6 +350,28 @@ QVariantList Runners::readChecks(const QString &output) {
         mac ? "xcode-select --install" : install + "python3");
     add("tmux", tr("tmux"), tr("version %1"), tr("Not installed. Sessions need it to outlive the connection."),
         install + "tmux");
+    const QString xcode = answers.value("xcode").second;
+    add("xcode", tr("Xcode"), tr("version %1"),
+        xcode == "selected" ? tr("Installed, but the Command Line Tools are selected instead of it.")
+        : xcode == "setup"  ? tr("The licence isn't accepted, or first launch isn't done.")
+                            : tr("Not installed. iOS apps need it: get it from the App Store."),
+        xcode == "selected" ? "sudo xcode-select -s /Applications/Xcode.app"
+        : xcode == "setup"  ? "sudo xcodebuild -license accept && sudo xcodebuild -runFirstLaunch"
+                            : QString());
+    add("simulator", tr("iOS Simulator"), tr("iOS %1"), tr("No iOS simulator runtime."),
+        "xcodebuild -downloadPlatform iOS");
+    add("cocoapods", tr("CocoaPods"), tr("version %1"), tr("Not installed. Many iOS projects use it."),
+        install + "cocoapods");
+    add("studio", tr("Android Studio"), tr("Installed"), tr("Not installed. Android apps need it."),
+        mac ? "brew install --cask android-studio" : "sudo snap install android-studio --classic");
+    const QString sdk = answers.value("androidsdk").second;
+    add("androidsdk", tr("Android SDK"), "%1",
+        sdk == "cmdline-tools"
+            ? tr("No command-line tools. Add them in Android Studio's SDK Manager, under SDK Tools.")
+            : tr("No SDK with platform-tools. Open Android Studio once to install it."),
+        {});
+    add("jdk", tr("Java (JDK)"), tr("version %1"), tr("Not installed. Gradle needs it to build Android apps."),
+        mac ? "brew install --cask temurin" : install + "openjdk-17-jdk");
     add("workspace", tr("Workspace"), "%1", tr("Can't write to %1."), {});
     add("disk", tr("Disk"), tr("%1 GB free"), tr("Only %1 GB free."), {});
     return list;
