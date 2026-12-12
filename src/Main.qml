@@ -208,8 +208,53 @@ ApplicationWindow {
                         onClicked: addProject.open()
                     }
 
-                    Item { Layout.fillWidth: true }
+                    Item { Layout.fillWidth: true; visible: !win.hasProjects }
 
+                    Label {
+                        objectName: "runStatus"
+                        // Takes the title bar's spare room, and gives it up
+                        // first when the window is narrow.
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 40
+                        Layout.leftMargin: 16
+                        horizontalAlignment: Text.AlignRight
+                        visible: win.hasProjects
+                        text: win.runText(win.run)
+                        elide: Text.ElideRight
+                        font.pixelSize: 12
+                        color: win.run.state === "unreachable" ? theme.colors.red
+                             : win.run.state === "running" ? theme.colors.green : theme.colors.muted
+                        ToolTip.visible: runHover.hovered && truncated
+                        ToolTip.text: text
+                        HoverHandler { id: runHover }
+                    }
+                    Button {
+                        id: runButton
+                        objectName: "runButton"
+                        visible: win.hasProjects
+                        Layout.rightMargin: 8
+                        text: win.run.dispatching ? qsTr("Pause") : qsTr("Run queue")
+                        focusPolicy: Qt.NoFocus
+                        Material.roundedScale: theme.radius
+                        ToolTip.visible: hovered
+                        ToolTip.text: win.run.dispatching
+                                      ? qsTr("Start no new tickets. The running one finishes. (Space)")
+                                      : qsTr("Run the In Progress queue on this project's machine, one ticket at a time (Space)")
+                        onClicked: dispatcher.setDispatching(backend.currentProject, !win.run.dispatching)
+                        contentItem: Label {
+                            text: runButton.text
+                            font: runButton.font
+                            color: win.run.dispatching ? theme.foreground : theme.accentForeground
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            implicitHeight: 34
+                            implicitWidth: 100
+                            radius: Math.min(4, theme.radius)
+                            color: win.run.dispatching ? Qt.alpha(theme.foreground, 0.08) : theme.accent
+                        }
+                    }
                     Button {
                         objectName: "machinesButton"
                         text: qsTr("Machines")
@@ -287,35 +332,65 @@ ApplicationWindow {
                         }
                     }
 
-                    Repeater {
-                        model: backend.repos
-                        delegate: AbstractButton {
-                            id: repoChip
-                            required property var modelData
-                            readonly property color tint: win.repoColors[modelData.index % win.repoColors.length]
-                            focusPolicy: Qt.NoFocus
-                            onClicked: backend.toggleRepo(modelData.repo)
-                            opacity: modelData.shown ? 1 : 0.4
-                            ToolTip.visible: hovered
-                            ToolTip.text: modelData.repo
-                            leftPadding: 8
-                            rightPadding: 8
-                            topPadding: 3
-                            bottomPadding: 3
-                            contentItem: Label {
-                                text: "● " + repoChip.modelData.tag + "  " + repoChip.modelData.open
-                                font.family: "monospace"
-                                font.pixelSize: 11
-                                color: repoChip.tint
+                    // The repo chips take what room is left, and scroll
+                    // sideways when there are more than fit.
+                    Flickable {
+                        id: chipScroll
+                        objectName: "repoChips"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 60
+                        implicitHeight: chipRow.implicitHeight
+                        contentWidth: chipRow.implicitWidth
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+                        interactive: contentWidth > width
+                        flickableDirection: Flickable.HorizontalFlick
+
+                        Row {
+                            id: chipRow
+                            spacing: 8
+                            Repeater {
+                                model: backend.repos
+                                delegate: AbstractButton {
+                                    id: repoChip
+                                    required property var modelData
+                                    readonly property color tint: win.repoColors[modelData.index % win.repoColors.length]
+                                    focusPolicy: Qt.NoFocus
+                                    onClicked: backend.toggleRepo(modelData.repo)
+                                    opacity: modelData.shown ? 1 : 0.4
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: modelData.repo
+                                    leftPadding: 8
+                                    rightPadding: 8
+                                    topPadding: 3
+                                    bottomPadding: 3
+                                    contentItem: Label {
+                                        text: "● " + repoChip.modelData.tag + "  " + repoChip.modelData.open
+                                        font.family: "monospace"
+                                        font.pixelSize: 11
+                                        color: repoChip.tint
+                                    }
+                                    background: Rectangle {
+                                        radius: Math.min(4, theme.radius)
+                                        color: Qt.alpha(repoChip.tint, repoChip.modelData.shown ? 0.14 : 0.04)
+                                    }
+                                }
                             }
-                            background: Rectangle {
-                                radius: Math.min(4, theme.radius)
-                                color: Qt.alpha(repoChip.tint, repoChip.modelData.shown ? 0.14 : 0.04)
+                        }
+
+                        // Fades out the edge where chips go on past it.
+                        Rectangle {
+                            x: chipScroll.contentX + chipScroll.width - width
+                            width: 32
+                            height: chipScroll.height
+                            visible: chipScroll.contentX + chipScroll.width < chipScroll.contentWidth - 1
+                            gradient: Gradient {
+                                orientation: Gradient.Horizontal
+                                GradientStop { position: 0; color: Qt.alpha(theme.background, 0) }
+                                GradientStop { position: 1; color: theme.background }
                             }
                         }
                     }
-
-                    Item { Layout.fillWidth: true }
 
                     Label {
                         text: backend.view === "flow" ? qsTr("Label") : qsTr("Columns")
@@ -353,44 +428,6 @@ ApplicationWindow {
                         focusPolicy: Qt.NoFocus
                         Material.roundedScale: theme.radius
                         onClicked: addColumn.open()
-                    }
-                    Label {
-                        objectName: "runStatus"
-                        Layout.maximumWidth: 420
-                        Layout.leftMargin: 8
-                        text: win.runText(win.run)
-                        elide: Text.ElideRight
-                        font.pixelSize: 12
-                        color: win.run.state === "unreachable" ? theme.colors.red
-                             : win.run.state === "running" ? theme.colors.green : theme.colors.muted
-                        ToolTip.visible: runHover.hovered && truncated
-                        ToolTip.text: text
-                        HoverHandler { id: runHover }
-                    }
-                    Button {
-                        id: runButton
-                        objectName: "runButton"
-                        text: win.run.dispatching ? qsTr("Pause") : qsTr("Run queue")
-                        focusPolicy: Qt.NoFocus
-                        Material.roundedScale: theme.radius
-                        ToolTip.visible: hovered
-                        ToolTip.text: win.run.dispatching
-                                      ? qsTr("Start no new tickets. The running one finishes. (Space)")
-                                      : qsTr("Run the In Progress queue on this project's machine, one ticket at a time (Space)")
-                        onClicked: dispatcher.setDispatching(backend.currentProject, !win.run.dispatching)
-                        contentItem: Label {
-                            text: runButton.text
-                            font: runButton.font
-                            color: win.run.dispatching ? theme.foreground : theme.accentForeground
-                            horizontalAlignment: Text.AlignHCenter
-                            verticalAlignment: Text.AlignVCenter
-                        }
-                        background: Rectangle {
-                            implicitHeight: 34
-                            implicitWidth: 100
-                            radius: Math.min(4, theme.radius)
-                            color: win.run.dispatching ? Qt.alpha(theme.foreground, 0.08) : theme.accent
-                        }
                     }
                     ToolButton {
                         objectName: "settingsButton"
@@ -453,11 +490,18 @@ ApplicationWindow {
                         anchors.fill: parent
                         anchors.margins: 16
                         anchors.topMargin: 4
-                        contentWidth: Math.max(width, 6 * 236)
+                        // Six columns fit a window down to about 1200 pixels;
+                        // below that the board scrolls, and says so.
+                        contentWidth: Math.max(width, 6 * 186 + 5 * 12)
                         contentHeight: height
                         clip: true
                         boundsBehavior: Flickable.StopAtBounds
                         interactive: contentWidth > width
+                        // Shown whenever there's more board than fits, so a cut-off
+                        // column reads as "scroll", not as broken.
+                        ScrollBar.horizontal: ScrollBar {
+                            policy: flowScroll.contentWidth > flowScroll.width ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
+                        }
 
                         Row {
                             height: flowScroll.height
@@ -490,11 +534,16 @@ ApplicationWindow {
                         anchors.margins: 16
                         anchors.topMargin: 4
                         readonly property int count: backend.planColumns.length
-                        contentWidth: Math.max(width, count * 248)
+                        contentWidth: Math.max(width, count * 208)
                         contentHeight: height
                         clip: true
                         boundsBehavior: Flickable.StopAtBounds
                         interactive: contentWidth > width
+                        // Shown whenever there's more board than fits, so a cut-off
+                        // column reads as "scroll", not as broken.
+                        ScrollBar.horizontal: ScrollBar {
+                            policy: planScroll.contentWidth > planScroll.width ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
+                        }
 
                         Row {
                             height: planScroll.height
