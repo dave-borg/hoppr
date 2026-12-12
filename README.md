@@ -75,4 +75,12 @@ cmake --install build --prefix ~/.local   # add it to the app launcher
 
 ## License
 
-MIT
+Copyright (C) 2026 Dave Borgeest
+
+Hoppr is free software: you can redistribute it and/or modify it under the terms of the GNU
+General Public License as published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version. See [LICENSE](LICENSE).
+
+Anyone may use, change and share Hoppr, but every copy and every changed version must stay
+under the GPL, with its source code available. It can't be taken into closed, proprietary
+software.
