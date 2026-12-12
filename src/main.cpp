@@ -16,6 +16,7 @@
 #include "log.h"
 #include "remote.h"
 #include "runners.h"
+#include "dispatcher.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -56,6 +57,8 @@ int main(int argc, char *argv[]) {
     Backend backend(&config, &github);
     Remote remote(qEnvironmentVariable("HOPPR_SSH", "ssh"));
     Runners runners(&config, &remote);
+    Dispatcher dispatcher(&config, &backend, &github, &remote);
+    QObject::connect(&runners, &Runners::machinesChanged, &dispatcher, &Dispatcher::changed);
     QObject::connect(&runners, &Runners::machineRemoved, &backend, &Backend::reloadProjects);
 
     QQmlApplicationEngine engine;
@@ -64,6 +67,7 @@ int main(int argc, char *argv[]) {
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
     engine.rootContext()->setContextProperty("runners", &runners);
+    engine.rootContext()->setContextProperty("dispatcher", &dispatcher);
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;

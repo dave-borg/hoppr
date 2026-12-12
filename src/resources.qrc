@@ -3,6 +3,9 @@
         <file alias="Main.qml">Main.qml</file>
         <file alias="BoardColumn.qml">BoardColumn.qml</file>
         <file alias="MachinesDialog.qml">MachinesDialog.qml</file>
+        <file alias="TicketDialog.qml">TicketDialog.qml</file>
+        <file alias="runner/hoppr-ticket">runner/hoppr-ticket</file>
+        <file alias="runner/hoppr-run">runner/hoppr-run</file>
         <file alias="ProjectSettings.qml">ProjectSettings.qml</file>
         <file alias="TicketCard.qml">TicketCard.qml</file>
         <file alias="hoppr.svg">../share/hoppr.svg</file>

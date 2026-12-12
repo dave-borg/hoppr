@@ -245,6 +245,7 @@ if command -v claude >/dev/null 2>&1; then
 else
   say claude fail missing
 fi
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then say python ok "$(python3 -V 2>&1 | awk '{print $2}')"; else say python fail missing; fi
 if command -v tmux >/dev/null 2>&1; then say tmux ok "$(tmux -V | awk '{print $2}')"; else say tmux fail missing; fi
 if mkdir -p "$ws" 2>/dev/null && [ -w "$ws" ]; then
   free=$(df -Pk "$ws" | awk 'NR==2 {print $4}')
@@ -307,6 +308,8 @@ QVariantList Runners::readChecks(const QString &output) {
         answers.value("claude").second == "signed-out" ? tr("Not signed in.") : tr("Not installed."),
         answers.value("claude").second == "signed-out" ? "claude auth login"
                                                        : "curl -fsSL https://claude.ai/install.sh | bash");
+    add("python", tr("Python 3"), tr("version %1"), tr("Not installed. Claude reports on tickets with it."),
+        mac ? "xcode-select --install" : install + "python3");
     add("tmux", tr("tmux"), tr("version %1"), tr("Not installed. Sessions need it to outlive the connection."),
         install + "tmux");
     add("workspace", tr("Workspace"), "%1", tr("Can't write to %1."), {});

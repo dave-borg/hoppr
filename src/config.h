@@ -23,6 +23,7 @@ struct ProjectConfig {
     QList<RepoConfig> repos;
     QList<LabelSet> labelSets;
     QString runner;  // a machine's name, or empty while none is set
+    bool dispatching = false;  // whether its queue is being run
 };
 
 struct MachineConfig {

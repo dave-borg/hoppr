@@ -110,6 +110,19 @@ public:
     Q_INVOKABLE QString ticketUrl(const QString &id) const;
 
     QList<Ticket> tickets(int project) const { return m_tickets.value(project); }
+    // A project's In Progress column in queue order: the top one runs.
+    QList<Ticket> queue(int project) const;
+    // The ticket, for the ticket window; empty when it's gone.
+    Q_INVOKABLE QVariantMap ticket(const QString &id) const;
+    // Answers Claude's question on a Blocked ticket: the answer goes on the
+    // issue as a comment and into the ticket's state, and the ticket goes to
+    // the top of the queue, to run next with the answer.
+    Q_INVOKABLE QString answer(const QString &id, const QString &text);
+    // Puts a ticket in Blocked with a reason, as Claude does when it asks.
+    void block(const QString &id, const QString &reason);
+    // Which tickets have Claude working on them right now, from the dispatcher.
+    void setRunning(const QSet<QString> &ids);
+    void showError(const QString &message);
 
 signals:
     void projectsChanged();
@@ -122,6 +135,10 @@ signals:
     void projectProblem(const QString &problem);
     void reposAdded();
     void reposProblem(const QString &problem);
+    // GitHub has been read again, for every project.
+    void synced();
+    // A project's queue changed here (a move, an answer), before GitHub has it.
+    void queueChanged();
 
 private:
     const ProjectConfig *project() const;
@@ -154,6 +171,7 @@ private:
     QHash<int, int> m_labelSet;
     QSet<QString> m_labelledRepos;
     QString m_labelFilter;
+    QSet<QString> m_running;
     int m_loading = 0;
     bool m_checkingRepos = false;
     QString m_error;

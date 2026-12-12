@@ -21,7 +21,23 @@ ApplicationWindow {
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     readonly property bool hasProjects: backend.projects.length > 0
     readonly property bool typing: addProject.opened || addColumn.opened || settings.opened || machines.opened
+                                   || ticketDialog.opened
     readonly property Item cardLayer: dragLayer
+    // The current project's queue: whether it runs, and what it's doing.
+    readonly property var run: dispatcher.projects[backend.currentProject] || ({})
+
+    function openTicket(id) { ticketDialog.show(id) }
+    function runText(run) {
+        switch (run.state) {
+        case "no-machine": return qsTr("No machine: pick one in settings (S)")
+        case "unreachable": return qsTr("Can't reach %1: %2").arg(run.machine).arg(run.detail)
+        case "starting": return qsTr("Starting: %1").arg(run.title)
+        case "running": return qsTr("Running on %1: %2").arg(run.machine).arg(run.title)
+        case "idle": return qsTr("Queue empty")
+        case "waiting": return qsTr("Waiting for your answers")
+        default: return run.detail ? run.detail : qsTr("Paused")
+        }
+    }
     readonly property color line: Qt.alpha(theme.foreground, 0.09)
     readonly property color raised: Qt.tint(theme.background, Qt.alpha(theme.foreground, 0.03))
     readonly property var repoColors: [theme.colors.blue, theme.colors.magenta, theme.colors.cyan,
@@ -64,6 +80,11 @@ ApplicationWindow {
     Shortcut { sequence: "R"; enabled: !win.typing; onActivated: backend.refresh() }
     Shortcut { sequence: "S"; enabled: !win.typing && win.hasProjects; onActivated: settings.open() }
     Shortcut { sequence: "M"; enabled: !win.typing; onActivated: machines.open() }
+    Shortcut {
+        sequence: "Space"
+        enabled: !win.typing && win.hasProjects
+        onActivated: dispatcher.setDispatching(backend.currentProject, !win.run.dispatching)
+    }
     Shortcut {
         sequence: "P"
         enabled: !win.typing && win.hasProjects
@@ -332,6 +353,44 @@ ApplicationWindow {
                         focusPolicy: Qt.NoFocus
                         Material.roundedScale: theme.radius
                         onClicked: addColumn.open()
+                    }
+                    Label {
+                        objectName: "runStatus"
+                        Layout.maximumWidth: 420
+                        Layout.leftMargin: 8
+                        text: win.runText(win.run)
+                        elide: Text.ElideRight
+                        font.pixelSize: 12
+                        color: win.run.state === "unreachable" ? theme.colors.red
+                             : win.run.state === "running" ? theme.colors.green : theme.colors.muted
+                        ToolTip.visible: runHover.hovered && truncated
+                        ToolTip.text: text
+                        HoverHandler { id: runHover }
+                    }
+                    Button {
+                        id: runButton
+                        objectName: "runButton"
+                        text: win.run.dispatching ? qsTr("Pause") : qsTr("Run queue")
+                        focusPolicy: Qt.NoFocus
+                        Material.roundedScale: theme.radius
+                        ToolTip.visible: hovered
+                        ToolTip.text: win.run.dispatching
+                                      ? qsTr("Start no new tickets. The running one finishes. (Space)")
+                                      : qsTr("Run the In Progress queue on this project's machine, one ticket at a time (Space)")
+                        onClicked: dispatcher.setDispatching(backend.currentProject, !win.run.dispatching)
+                        contentItem: Label {
+                            text: runButton.text
+                            font: runButton.font
+                            color: win.run.dispatching ? theme.foreground : theme.accentForeground
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle {
+                            implicitHeight: 34
+                            implicitWidth: 100
+                            radius: Math.min(4, theme.radius)
+                            color: win.run.dispatching ? Qt.alpha(theme.foreground, 0.08) : theme.accent
+                        }
                     }
                     ToolButton {
                         objectName: "settingsButton"
@@ -715,6 +774,11 @@ ApplicationWindow {
         objectName: "machinesDialog"
     }
 
+    TicketDialog {
+        id: ticketDialog
+        objectName: "ticketDialog"
+    }
+
     Popup {
         id: help
         objectName: "help"
@@ -740,6 +804,7 @@ ApplicationWindow {
                     { keys: "N", action: qsTr("New project") },
                     { keys: "S", action: qsTr("Project settings: repos, tags, name") },
                     { keys: "M", action: qsTr("Runner machines") },
+                    { keys: "Space", action: qsTr("Run or pause the project's queue") },
                     { keys: "L", action: qsTr("Add a label column to the plan") },
                     { keys: "R", action: qsTr("Read GitHub again") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },

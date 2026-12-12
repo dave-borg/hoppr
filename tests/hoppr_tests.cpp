@@ -22,6 +22,7 @@
 #include "keyring.h"
 #include "remote.h"
 #include "runners.h"
+#include "dispatcher.h"
 #include "ticketstate.h"
 #include "theme.h"
 #include "translator.h"
@@ -185,8 +186,10 @@ struct FakeGitHub {
                                   "  'issue list') cat \"$dir/${4//\\//_}.json\" ;;\n"
                                   "  'repo view') if [[ \"$3\" == *missing* ]]; then echo 'GraphQL: Could not resolve to a Repository' >&2; exit 1; fi\n"
                                   "               echo \"{\\\"nameWithOwner\\\":\\\"$3\\\",\\\"hasIssuesEnabled\\\":true}\" ;;\n"
-                                  "  'issue view') if [ -f \"$dir/body-$3\" ]; then python3 -c 'import json,sys; print(json.dumps({\"body\": open(sys.argv[1]).read()}))' \"$dir/body-$3\"; \n"
+                                  "  'issue view') if [[ \"$*\" == *'--json labels'* ]]; then python3 -c 'import json,sys; print(json.dumps({\"labels\": next(i[\"labels\"] for i in json.load(open(sys.argv[1])) if i[\"number\"] == int(sys.argv[2]))}))' \"$dir/${5//\\//_}.json\" \"$3\"; \n"
+                                  "               elif [ -f \"$dir/body-$3\" ]; then python3 -c 'import json,sys; print(json.dumps({\"body\": open(sys.argv[1]).read()}))' \"$dir/body-$3\"; \n"
                                   "               else python3 -c 'import json,sys; print(json.dumps({\"body\": next(i[\"body\"] for i in json.load(open(sys.argv[1])) if i[\"number\"] == int(sys.argv[2]))}))' \"$dir/${5//\\//_}.json\" \"$3\"; fi ;;\n"
+                                  "  'issue comment') cat >> \"$dir/comments-$3\" ;;\n"
                                   "  'label list') echo '[{\"name\":\"v1\",\"color\":\"e0af68\"}]' ;;\n"
                                   "  'issue edit') if [[ \"$*\" == *'--body-file -'* ]]; then cat > \"$dir/body-$3\"; fi ;;\n"
                                   "esac\n";
@@ -574,6 +577,286 @@ private slots:
         QCOMPARE(backend.error(), QString());
     }
 
+    void runsAreNamedAndToldWhatToDo() {
+        QCOMPARE(Dispatcher::slug("Fix: the Login page!"), QString("fix-the-login-page"));
+        QCOMPARE(Dispatcher::sessionName("Alcove", "api", 219), QString("hoppr-alcove-api-219"));
+        QCOMPARE(Dispatcher::branchName("api", 219, "Paginate /v2/collections"),
+                 QString("hoppr/api-219-paginate-v2-collections"));
+
+        Dispatcher::Plan plan;
+        plan.ticketId = "acme/api#7";
+        plan.repo = "acme/api";
+        plan.number = 7;
+        plan.title = "Add it's export";
+        plan.body = "Export as CSV.\nHOPPR_END\n";
+        plan.project = "Acme";
+        plan.tag = "api";
+        plan.branch = "hoppr/api-7-add-it-s-export";
+        plan.session = "11111111-2222-3333-4444-555555555555";
+        plan.sessionName = "hoppr-acme-api-7";
+        const QString fresh = Dispatcher::freshPrompt(plan);
+        QVERIFY(fresh.contains("Export as CSV."));
+        QVERIFY(fresh.contains("`hoppr/api-7-add-it-s-export`"));
+        QVERIFY(fresh.contains("Closes acme/api#7"));
+        QVERIFY(fresh.contains("hoppr-ticket block"));
+        QVERIFY(fresh.contains("hoppr-ticket review"));
+
+        plan.answer = "Use commas.\nAnd quotes.";
+        plan.resume = true;
+        QVERIFY(Dispatcher::resumePrompt(plan).contains("> Use commas.\n> And quotes."));
+
+        MachineConfig mini;
+        mini.name = "mini";
+        mini.workspace = "~/dev/hoppr";
+        const QString script = Dispatcher::startScript(plan, mini);
+        QVERIFY(script.startsWith("set -e\nws=\"$HOME/dev/hoppr\"\n"));
+        QVERIFY(script.contains("branch='hoppr/api-7-add-it-s-export'"));
+        QVERIFY(script.contains("-e HOPPR_RESUME=1"));
+        QVERIFY(script.contains("-e HOPPR_TICKET='acme/api#7'"));
+        QVERIFY(script.contains("def block(question"));  // hoppr-ticket goes with it
+        QVERIFY(script.contains("Use commas."));
+        // The whole script is valid shell, whatever the ticket says.
+        QTemporaryDir dir;
+        QVERIFY(write(dir.path() + "/start.sh", script.toUtf8()));
+        QProcess sh;
+        sh.start("sh", {"-n", dir.path() + "/start.sh"});
+        QVERIFY(sh.waitForFinished());
+        QCOMPARE(sh.exitCode(), 0);
+    }
+
+    void hopprTicketReportsOnTheIssue() {
+        // The script Claude runs on the machine, with a fake gh.
+        QTemporaryDir ws;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        QVERIFY(QFile::copy(gh.program(), ws.path() + "/gh"));
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert("PATH", ws.path() + ":" + env.value("PATH"));
+        env.insert("HOPPR_REPO", "acme/api");
+        env.insert("HOPPR_ISSUE", "3");
+        env.insert("HOPPR_TICKET", "acme/api#3");
+        env.insert("HOPPR_WS", ws.path());
+        env.insert("HOPPR_NO_GIT", "1");
+        const QString script = QFINDTESTDATA("../src/runner/hoppr-ticket");
+        auto run = [&](const QStringList &args, const QByteArray &input = {}) {
+            QProcess p;
+            p.setProcessEnvironment(env);
+            p.start("python3", QStringList{script} + args);
+            p.write(input);
+            p.closeWriteChannel();
+            p.waitForFinished();
+            return QPair<int, QString>(p.exitCode(), QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError()));
+        };
+
+        QCOMPARE(run({"progress", "Writing tests", "--checks", "2/5"}).first, 0);
+        QJsonObject state = TicketState::readState(gh.body(3));
+        QCOMPARE(state.value("step").toString(), QString("Writing tests"));
+        QCOMPARE(state.value("checksTotal").toInt(), 5);
+        QCOMPARE(state.value("rank").toInt(), 1);  // what the app wrote stays
+
+        QCOMPARE(run({"block", "CSV or JSON?"}).first, 0);
+        QVERIFY(gh.calls().contains("issue edit 3 --repo acme/api --body-file - --add-label hoppr:blocked --remove-label hoppr:in-progress"));
+        state = TicketState::readState(gh.body(3));
+        QCOMPARE(state.value("question").toString(), QString("CSV or JSON?"));
+        QVERIFY(!state.contains("step"));
+        QFile comments(gh.path("comments-3"));
+        QVERIFY(comments.open(QIODevice::ReadOnly));
+        QVERIFY(comments.readAll().contains("CSV or JSON?"));
+        QFile events(ws.path() + "/events.log");
+        QVERIFY(events.open(QIODevice::ReadOnly));
+        const QList<QByteArray> lines = events.readAll().trimmed().split('\n');
+        QCOMPARE(lines.size(), 2);
+        QCOMPARE(QJsonDocument::fromJson(lines[1]).object().value("event").toString(), QString("blocked"));
+
+        // A ticket that's still In Progress when Claude exits goes to Blocked.
+        QCOMPARE(run({"finished", "1"}).first, 0);
+        QVERIFY(TicketState::readState(gh.body(3)).value("question").toString().contains("stopped without finishing"));
+
+        const auto shown = run({"show"}, "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Looking.\"},"
+                                         "{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"npm test\"}}]}}\n"
+                                         "{\"type\":\"result\",\"subtype\":\"success\",\"num_turns\":4}\n");
+        QVERIFY(shown.second.contains("Looking."));
+        QVERIFY(shown.second.contains("→ Bash npm test"));
+        QVERIFY(shown.second.contains("success after 4 turns"));
+        QVERIFY(run({"teleport"}).first != 0);
+    }
+
+    void aTicketRunsEndToEnd() {
+        // The real start script, worktree, tmux session, hoppr-run and
+        // hoppr-ticket, on this machine, with a stand-in gh and Claude: the
+        // Claude reports progress, opens a "pull request" and goes to review.
+        QTemporaryDir t;
+        const QString root = t.path();
+        auto sh = [&](const QString &script, const QProcessEnvironment &env = QProcessEnvironment::systemEnvironment()) {
+            QProcess p;
+            p.setProcessEnvironment(env);
+            p.start("sh", {"-c", script});
+            p.waitForFinished(30000);
+            return QPair<int, QString>(p.exitCode(), QString::fromUtf8(p.readAllStandardOutput() + p.readAllStandardError()));
+        };
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert("HOME", root + "/home");
+        env.insert("TMUX_TMPDIR", root);
+        env.remove("TMUX");
+        env.insert("PATH", root + "/bin:" + env.value("PATH"));
+        for (const char *key : {"GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"})
+            env.insert(key, "Hoppr Test");
+        for (const char *key : {"GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"})
+            env.insert(key, "test@example.com");
+        QVERIFY(QDir().mkpath(root + "/home") && QDir().mkpath(root + "/bin"));
+        const auto made = sh("set -e; cd '" + root + "'; git init -q --bare -b main origin.git; git clone -q origin.git seed 2>/dev/null; "
+                             "cd seed; echo hi > README; git add README; git commit -q -m first; git push -q origin main", env);
+        QVERIFY2(made.first == 0, qPrintable(made.second));
+
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        QVERIFY(write(root + "/bin/gh", ("#!/bin/bash\n"
+                                         "case \"$1 $2\" in\n"
+                                         "  'repo clone') exec git clone -q '" + root + "/origin.git' \"$4\" ;;\n"
+                                         "  'pr view') echo '{\"url\":\"https://example.com/pr/1\"}'; exit 0 ;;\n"
+                                         "esac\n"
+                                         "[[ \"$*\" == *'--json labels'* ]] && { echo '{\"labels\":[{\"name\":\"hoppr:in-review\"}]}'; exit 0; }\n"
+                                         "exec '" + gh.program() + "' \"$@\"\n").toUtf8()));
+        QVERIFY(write(root + "/bin/claude", "#!/bin/bash\n"
+                                            "echo \"$*\" > \"$HOPPR_WS/claude-args\"\n"
+                                            "echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"On it.\"}]}}'\n"
+                                            "echo done > feature.txt\n"
+                                            "hoppr-ticket progress 'Wrote the feature' >/dev/null\n"
+                                            "hoppr-ticket review >/dev/null\n"));
+        for (const char *tool : {"gh", "claude"})
+            QFile::setPermissions(root + "/bin/" + QString::fromLatin1(tool), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        Dispatcher::Plan plan;
+        plan.ticketId = "acme/api#3";
+        plan.repo = "acme/api";
+        plan.number = 3;
+        plan.title = "Queued first";
+        plan.project = "Acme";
+        plan.tag = "api";
+        plan.branch = Dispatcher::branchName("api", 3, plan.title);
+        plan.session = "11111111-2222-3333-4444-555555555555";
+        plan.sessionName = Dispatcher::sessionName("Acme", "api", 3);
+        MachineConfig machine;
+        machine.workspace = root + "/ws";
+        const auto started = sh(Dispatcher::startScript(plan, machine), env);
+        QVERIFY2(started.first == 0 && started.second.contains("hoppr:started"), qPrintable(started.second));
+        // Starting again while it runs is refused by the live session.
+        const auto again = sh(Dispatcher::startScript(plan, machine), env);
+        QVERIFY2(again.second.contains("hoppr:already-running") || again.second.contains("hoppr:started"), qPrintable(again.second));
+
+        QTRY_VERIFY_WITH_TIMEOUT(QFile(root + "/ws/events.log").size() > 0 &&
+                                     sh("grep -q exited '" + root + "/ws/events.log'").first == 0, 20000);
+        const auto events = sh("cat '" + root + "/ws/events.log'");
+        QVERIFY2(events.second.contains("\"progress\"") && events.second.contains("\"review\""), qPrintable(events.second));
+        QVERIFY(!events.second.contains("\"blocked\""));
+        // The work is on its own branch on GitHub's side, never on main.
+        const auto log = sh("git --git-dir='" + root + "/origin.git' log --format=%s " + plan.branch);
+        QVERIFY2(log.second.contains("hoppr: Wrote the feature"), qPrintable(log.second));
+        QCOMPARE(sh("git --git-dir='" + root + "/origin.git' log --format=%s main").second.trimmed(), QString("first"));
+        // The issue says In Review, with the pull request.
+        QVERIFY(gh.calls().contains("issue edit 3 --repo acme/api --body-file - --add-label hoppr:in-review --remove-label hoppr:in-progress,hoppr:blocked"));
+        QCOMPARE(TicketState::readState(gh.body(3)).value("pr").toString(), QString("https://example.com/pr/1"));
+        const auto args = sh("cat '" + root + "/ws/claude-args'");
+        QVERIFY2(args.second.contains("--session-id 11111111-2222-3333-4444-555555555555"), qPrintable(args.second));
+        QVERIFY(args.second.contains("--dangerously-skip-permissions"));
+        QVERIFY(QFile::exists(root + "/ws/logs/acme/api-3.jsonl"));
+        sh("tmux kill-server 2>/dev/null; true", env);
+    }
+
+    void queueRunsOneTicketAtATime() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        // A machine that runs nothing: it keeps each script, answers tmux ls
+        // from its list of live sessions, and starts one by adding to it.
+        const QString ssh = dir.path() + "/ssh";
+        QVERIFY(write(ssh, "#!/bin/bash\nd=\"$(dirname \"$0\")\"\nscript=$(cat)\n"
+                           "n=$(ls \"$d\"/script-* 2>/dev/null | wc -l)\nprintf '%s' \"$script\" > \"$d/script-$n\"\n"
+                           "case \"$script\" in\n"
+                           "  *'tail -n 0 -F'*) exec sleep 30 ;;\n"
+                           "  *'tmux new-session'*) echo \"$script\" | sed -n \"s/^name='\\(.*\\)'$/\\1/p\" >> \"$d/live\"; echo hoppr:started ;;\n"
+                           "  *'tmux ls'*) cat \"$d/live\" 2>/dev/null; exit 0 ;;\n"
+                           "  *'kill-session'*) : > \"$d/live\" ;;\n"
+                           "esac\n"));
+        QFile::setPermissions(ssh, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
+        Remote remote(ssh, "/bin/false", dir.path() + "/ctl");
+        Dispatcher dispatcher(&config, &backend, &github, &remote);
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
+        QTRY_VERIFY(!backend.loading());
+        MachineConfig mini;
+        mini.name = "mini";
+        mini.host = "mini.local";
+        config.machines.append(mini);
+        backend.setProjectRunner("mini");
+        QCOMPARE(dispatcher.projects()[0].toMap().value("state").toString(), QString("paused"));
+
+        dispatcher.setDispatching(0, true);
+        QTRY_COMPARE(dispatcher.projects()[0].toMap().value("state").toString(), QString("running"));
+        // The top of the queue, #3, was claimed on its issue, then started.
+        const QJsonObject claim = TicketState::readState(gh.body(3));
+        QCOMPARE(claim.value("runner").toString(), QString("mini"));
+        QCOMPARE(claim.value("branch").toString(), QString("hoppr/api-3-queued-first"));
+        QCOMPARE(claim.value("rank").toInt(), 1);
+        QVERIFY(!claim.value("session").toString().isEmpty());
+        QFile live(dir.path() + "/live");
+        QVERIFY(live.open(QIODevice::ReadOnly));
+        QCOMPARE(live.readAll().trimmed(), QByteArray("hoppr-acme-api-3"));
+        QCOMPARE(dispatcher.sessionKind("acme/api#3"), QString("watch"));
+        QCOMPARE(dispatcher.sessionKind("acme/api#1"), QString("ask"));
+        QVERIFY(backend.ticket("acme/api#3").value("running").toBool());
+
+        // Looking again starts nothing new while #3 runs.
+        auto starts = [&]() {
+            int count = 0;
+            for (const QFileInfo &f : QDir(dir.path()).entryInfoList({"script-*"})) {
+                QFile file(f.filePath());
+                count += file.open(QIODevice::ReadOnly) && file.readAll().contains("tmux new-session");
+            }
+            return count;
+        };
+        backend.refresh();
+        QTRY_VERIFY(!backend.loading());
+        QTest::qWait(500);
+        QCOMPARE(starts(), 1);
+
+        // Stopping it blocks it, and the next one in the queue starts.
+        dispatcher.stop("acme/api#3");
+        QCOMPARE(backend.ticket("acme/api#3").value("column").toString(), QString("blocked"));
+        QTRY_COMPARE(starts(), 2);
+        QTRY_COMPARE(dispatcher.projects()[0].toMap().value("title").toString(), QString("Queued second"));
+        QTRY_COMPARE(backend.pendingWrites(), 0);
+    }
+
+    void answeringQueuesTheTicketFirst() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
+        QTRY_VERIFY(!backend.loading());
+
+        QVERIFY(!backend.answer("acme/api#4", "  ").isEmpty());
+        QSignalSpy queued(&backend, &Backend::queueChanged);
+        QCOMPARE(backend.answer("acme/api#4", "The second way."), QString());
+        QCOMPARE(titles(backend.columns(), TicketState::InProgress).first(), QString("Stuck"));
+        QVERIFY(queued.wait(5000));
+        QTRY_COMPARE(backend.pendingWrites(), 0);
+        const QJsonObject state = TicketState::readState(gh.body(4));
+        QCOMPARE(state.value("answer").toString(), QString("The second way."));
+        QVERIFY(!state.contains("question"));
+        QVERIFY(state.value("rank").toDouble() < 1);
+        QVERIFY(gh.calls().contains("issue edit 4 --repo acme/api --add-label hoppr:in-progress --remove-label hoppr:blocked --body-file -"));
+        QFile comments(gh.path("comments-4"));
+        QVERIFY(comments.open(QIODevice::ReadOnly));
+        QVERIFY(comments.readAll().contains("The second way."));
+    }
+
     void boardReadsGitHub() {
         QTemporaryDir dir;
         FakeGitHub gh;
@@ -926,6 +1209,7 @@ private slots:
         Remote remote(dir.path() + "/no-ssh", "/bin/false", dir.path() + "/ctl");
         Keyring keyring(dir.path() + "/no-secret-tool");
         Runners runners(&config, &remote, &keyring);
+        Dispatcher dispatcher(&config, &backend, &github, &remote);
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -937,6 +1221,7 @@ private slots:
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("backend", &backend);
         engine.rootContext()->setContextProperty("runners", &runners);
+        engine.rootContext()->setContextProperty("dispatcher", &dispatcher);
         engine.load(QUrl("qrc:/Main.qml"));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
@@ -1001,6 +1286,22 @@ private slots:
         QTRY_VERIFY(machines->property("opened").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!machines->property("visible").toBool());
+
+        // A blocked ticket opens with its question, and answering it queues it.
+        auto *ticket = window->findChild<QObject *>("ticketDialog");
+        QMetaObject::invokeMethod(window, "openTicket", Q_ARG(QVariant, QString("acme/api#4")));
+        QTRY_VERIFY(ticket->property("opened").toBool());
+        QCOMPARE(ticket->property("kind").toString(), QString("none"));  // no machine yet
+        for (const char c : QByteArray("Second way"))
+            QTest::keyClick(window, c);
+        QTest::keyClick(window, Qt::Key_Return, Qt::ControlModifier);
+        QTRY_VERIFY(!ticket->property("visible").toBool());
+        QCOMPARE(backend.ticket("acme/api#4").value("column").toString(), QString("in-progress"));
+        // Space runs the queue, which says it has no machine.
+        QTest::keyClick(window, Qt::Key_Space);
+        QTRY_COMPARE(dispatcher.projects()[0].toMap().value("state").toString(), QString("no-machine"));
+        QTest::keyClick(window, Qt::Key_Space);
+        QCOMPARE(dispatcher.projects()[0].toMap().value("dispatching").toBool(), false);
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');

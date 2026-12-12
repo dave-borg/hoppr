@@ -3,7 +3,8 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-// One ticket. Drag it to another column; click it to open the issue.
+// One ticket. Drag it to another column; click it to see it, answer it, or
+// open its Claude session.
 Item {
     id: root
     required property var ticket
@@ -18,7 +19,7 @@ Item {
                                        theme.colors.orange, theme.colors.green, theme.colors.yellow]
     readonly property color repoColor: repoColors[ticket.repoIndex % repoColors.length]
     readonly property bool blocked: ticket.column === "blocked"
-    readonly property bool running: ticket.column === "in-progress" && ticket.queuePosition === 1 && ticket.step !== ""
+    readonly property bool running: ticket.running === true
 
     implicitHeight: card.implicitHeight
     implicitWidth: 240
@@ -82,7 +83,7 @@ Item {
                 }
             }
         }
-        TapHandler { onTapped: Qt.openUrlExternally(ticket.url) }
+        TapHandler { onTapped: win.openTicket(root.ticketId) }
 
         ColumnLayout {
             id: content

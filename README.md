@@ -46,6 +46,7 @@ to the top of the queue.
 | N | New project |
 | S | Project settings: repos, tags, name, the machine it runs on |
 | M | Runner machines |
+| Space | Run or pause the project's queue |
 | L | Add a label column to the plan |
 | R | Read GitHub again |
 | ? | Show the shortcuts |
@@ -53,6 +54,10 @@ to the top of the queue.
 
 Hoppr talks to GitHub through the [GitHub CLI](https://cli.github.com), so install it and run
 `gh auth login` first.
+
+Press **Run queue** (`Space`) and Hoppr works through In Progress from the top, one ticket at a
+time, on the project's machine. Click a ticket to answer Claude's question, watch Claude work,
+or open a Claude session about it. How it works: [docs/architecture.md](docs/architecture.md#dispatching).
 
 Tickets run on machines you reach over ssh, such as a Mac mini. Add them with `M`; Hoppr checks
 each for git, gh, Claude Code and tmux, and gives the command to fix anything missing. Key

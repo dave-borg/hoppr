@@ -35,6 +35,9 @@ public:
     // Answers the body that was written.
     void updateState(const QString &repo, int number, const QJsonObject &fields, const QStringList &add,
                      const QStringList &remove, Done done);
+    // Adds a comment to an issue: what a person reads on GitHub, and never
+    // overwrites anything.
+    void comment(const QString &repo, int number, const QString &text, Done done);
     void setClosed(const QString &repo, int number, bool closed, Done done);
     void createLabel(const QString &repo, const QString &name, const QString &color, const QString &description,
                      Done done);

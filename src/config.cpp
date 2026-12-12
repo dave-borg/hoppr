@@ -30,13 +30,14 @@ QJsonObject Config::toJson(const ProjectConfig &project) {
     QJsonArray sets;
     for (const LabelSet &set : project.labelSets)
         sets.append(QJsonObject{{"name", set.name}, {"labels", QJsonArray::fromStringList(set.labels)}});
-    return {{"name", project.name}, {"repos", repos}, {"labelSets", sets}, {"runner", project.runner}};
+    return {{"name", project.name}, {"repos", repos}, {"labelSets", sets}, {"runner", project.runner}, {"dispatching", project.dispatching}};
 }
 
 ProjectConfig Config::projectFromJson(const QJsonObject &json) {
     ProjectConfig project;
     project.name = json.value("name").toString();
     project.runner = json.value("runner").toString();
+    project.dispatching = json.value("dispatching").toBool();
     for (const QJsonValue &value : json.value("repos").toArray()) {
         const QJsonObject repo = value.toObject();
         const QString full = repo.value("repo").toString();

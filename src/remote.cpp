@@ -21,6 +21,16 @@ Remote::Remote(const QString &ssh, const QString &askpass, const QString &contro
                        ? QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/hoppr/ssh"
                        : controlDir) {}
 
+Remote::~Remote() {
+    // Commands still running when Hoppr quits are left to finish on the
+    // machine; only the local ssh goes.
+    for (QProcess *process : findChildren<QProcess *>()) {
+        process->disconnect();
+        process->kill();
+        process->waitForFinished(1000);
+    }
+}
+
 QString Remote::expandHome(const QString &path) {
     if (path == "~")
         return QDir::homePath();
@@ -86,17 +96,65 @@ QString Remote::explain(const QString &error) {
     return error;
 }
 
-void Remote::run(const MachineConfig &machine, const QString &script, Done done, int timeoutMs) {
-    QDir().mkpath(m_controlDir);
-    auto *process = new QProcess(this);
-    auto locker = std::make_shared<QEventLoopLocker>();
+QProcessEnvironment Remote::environment(const MachineConfig &machine) const {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     if (machine.keyMode == "file") {
         env.insert("SSH_ASKPASS", m_askpass);
         env.insert("SSH_ASKPASS_REQUIRE", "force");
         env.insert("HOPPR_ASKPASS", expandHome(machine.keyPath));
     }
-    process->setProcessEnvironment(env);
+    return env;
+}
+
+QProcess *Remote::stream(const MachineConfig &machine, const QString &script,
+                         std::function<void(const QByteArray &)> onLine, std::function<void(const QString &)> onEnd) {
+    QDir().mkpath(m_controlDir);
+    auto *process = new QProcess(this);
+    process->setProcessEnvironment(environment(machine));
+    auto buffer = std::make_shared<QByteArray>();
+    connect(process, &QProcess::readyReadStandardOutput, this, [process, buffer, onLine]() {
+        buffer->append(process->readAllStandardOutput());
+        qsizetype end;
+        while ((end = buffer->indexOf('\n')) >= 0) {
+            const QByteArray line = buffer->left(end).trimmed();
+            buffer->remove(0, end + 1);
+            if (!line.isEmpty())
+                onLine(line);
+        }
+    });
+    auto ended = std::make_shared<bool>(false);
+    auto end = [process, ended, onEnd](const QString &error) {
+        if (*ended)
+            return;
+        *ended = true;
+        process->deleteLater();
+        onEnd(error);
+    };
+    connect(process, &QProcess::errorOccurred, this, [end, this](QProcess::ProcessError e) {
+        if (e == QProcess::FailedToStart)
+            end(tr("ssh (%1) isn't installed.").arg(m_ssh));
+    });
+    connect(process, &QProcess::finished, this, [process, end](int code, QProcess::ExitStatus) {
+        end(code == 0 ? QString() : explain(QString::fromUtf8(process->readAllStandardError()).trimmed()));
+    });
+    qCInfo(lcRemote).noquote() << "following" << machine.name;
+    process->start(m_ssh, sshArgs(machine, m_controlDir) << "/bin/sh -s");
+    process->write(pathLine(machine).toUtf8() + script.toUtf8());
+    process->closeWriteChannel();
+    return process;
+}
+
+void Remote::run(const MachineConfig &machine, const QString &script, Done done, int timeoutMs) {
+    runScript(machine, script, [done](int code, const QByteArray &out, const QString &error) {
+        done(code == 0, out, error);
+    }, timeoutMs);
+}
+
+void Remote::runScript(const MachineConfig &machine, const QString &script, Finished done, int timeoutMs) {
+    QDir().mkpath(m_controlDir);
+    auto *process = new QProcess(this);
+    auto locker = std::make_shared<QEventLoopLocker>();
+    process->setProcessEnvironment(environment(machine));
     const QStringList args = sshArgs(machine, m_controlDir) << "/bin/sh -s";
     QElapsedTimer timer;
     timer.start();
@@ -114,7 +172,7 @@ void Remote::run(const MachineConfig &machine, const QString &script, Done done,
             return;
         *finished = true;
         process->deleteLater();
-        done(false, {}, tr("ssh (%1) isn't installed.").arg(m_ssh));
+        done(-1, {}, tr("ssh (%1) isn't installed.").arg(m_ssh));
     });
     connect(process, &QProcess::finished, this, [process, locker, done, finished, machine, timer](
                                                     int code, QProcess::ExitStatus status) {
@@ -127,12 +185,12 @@ void Remote::run(const MachineConfig &machine, const QString &script, Done done,
         // 255 is ssh's own failure; anything else is the script's.
         if (status != QProcess::NormalExit || code == 255) {
             qCWarning(lcRemote).noquote() << "ssh to" << machine.name << "failed after" << timer.elapsed() << "ms:" << error;
-            done(false, output, status != QProcess::NormalExit ? tr("No answer from %1 in time.").arg(machine.name)
-                                                               : explain(error));
+            done(status != QProcess::NormalExit ? -1 : 255, output,
+                 status != QProcess::NormalExit ? tr("No answer from %1 in time.").arg(machine.name) : explain(error));
             return;
         }
         qCInfo(lcRemote).noquote() << "done on" << machine.name << "- exit" << code << "in" << timer.elapsed() << "ms";
-        done(code == 0, output, error);
+        done(code, output, error);
     });
     process->start(m_ssh, args);
     process->write(pathLine(machine).toUtf8() + script.toUtf8());

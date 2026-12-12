@@ -32,26 +32,64 @@ ticket's full state.
   See [runners.md](runners.md).
 - **`src/Main.qml` and friends**: layout and keys only.
 
-## Dispatching (next milestone)
+## Dispatching
 
-The app dispatches. For each project with a queue, it:
+`src/dispatcher.*` runs each project's queue. **Run queue** (`Space`) turns it on for the
+project; it stays on until you pause it, across restarts. Whenever GitHub has been read, or the
+queue changes here, it looks at each running project:
 
-1. Takes the top ticket in In Progress.
-2. Claims it, then over ssh starts `claude` in a tmux session on the project's machine, in the
-   ticket's own worktree on its own branch, with the ticket and the project's rules as context.
-3. Claude updates the ticket itself with `hoppr-ticket`, a small script Hoppr installs on the
-   runner: `hoppr-ticket progress`, `hoppr-ticket block "question"`,
-   `hoppr-ticket review <pr>`. Each call commits and pushes first, then edits the issue with
-   `gh`, then writes a line to `~/hoppr/events.log`.
-4. The app follows that log over one long-lived `ssh … tail -F`, so it reacts the moment a
-   ticket blocks or finishes rather than polling.
-5. If Claude stops without calling `block` or `review`, the app marks the ticket Blocked with
-   "Claude stopped without finishing". The ticket's state is never left stale.
+1. It asks the project's machine which tmux sessions are alive (`tmux ls`). A queued ticket
+   with a live session is running: nothing to do. This is asked every time rather than
+   remembered, so a session that died, or one started from another laptop, shows as it is.
+2. Otherwise it takes the top ticket in In Progress and **claims** it: the machine, branch and
+   Claude session id go into the issue's state block, and any answer waiting there is used up.
+3. Over ssh it runs the start script: installs `hoppr-ticket` and `hoppr-run` into the
+   workspace's `bin`, clones the repo or fetches it, makes the ticket's worktree on its branch
+   (from the pushed branch when one exists, otherwise from the default branch), writes the
+   prompt to a file, and starts `hoppr-run` in a tmux session named for the ticket. A session
+   with that name already alive means someone else started it, so it's left alone.
+4. `hoppr-run` runs `claude -p` with the prompt, its own session id, and no permission prompts,
+   since nobody is watching. Its output is kept in `logs/` and shown, readably, in the tmux
+   session.
 
-Unblocking writes your answer to the issue, puts the ticket at the top of the queue, and when
-its turn comes types the answer into the same tmux session, so Claude keeps its context. If
-that session is gone, `claude --resume` picks it up from the session id in the state block.
+Claude reports with **`hoppr-ticket`** (`src/runner/hoppr-ticket`, Python 3.9):
 
-Opening a session runs your terminal with `ssh -t <machine> tmux attach -t hoppr-<tag>-<n>`.
-An Ask session for a Backlog or Ready ticket starts a fresh `claude` in a read-only checkout,
-with the ticket as context and permission to edit only the issue.
+| Command | Does |
+| --- | --- |
+| `hoppr-ticket progress "step" [--checks 3/5]` | Commits and pushes, sets the step on the issue |
+| `hoppr-ticket block "question"` | Commits and pushes, moves the issue to Blocked with the question, and comments it on the issue |
+| `hoppr-ticket review [pr url]` | Commits and pushes, moves the issue to In Review with its pull request |
+
+Each one ends with a line in the workspace's `events.log`. The app follows that file over one
+ssh connection per machine (`tail -F`), so when a ticket blocks or goes to review it reads
+GitHub at once and starts the next. When Claude exits, `hoppr-run` runs `hoppr-ticket
+finished`: a ticket still In Progress then goes to Blocked with "Claude stopped without
+finishing", so a ticket never claims to run when nothing is.
+
+The queue stops only when it's empty or everything left is Blocked. If a ticket can't even
+start (a clone fails, gh isn't signed in), the ticket goes to Blocked with the reason and the
+queue pauses, since the next ticket would most likely fail the same way.
+
+**Answering** a Blocked ticket (click it) posts the answer as a comment, stores it in the
+state block, and puts the ticket at the top of the queue. When it runs, Claude resumes the
+same session (`claude --resume`) with the answer as its next message, so it keeps everything
+it knew. Moving a Blocked ticket back to In Progress by hand does the same without an answer:
+Claude is told to read the issue's comments.
+
+**Sessions.** Clicking a ticket offers its Claude session, in your terminal over ssh:
+
+- **Watch Claude** for the running ticket: attaches to its tmux session.
+- **Open Claude session** for a ticket that has run: `claude --resume` in its worktree, to
+  talk it through or take over.
+- **Ask Claude about it** for any other ticket: a new Claude in Hoppr's clone of the repo,
+  with the ticket, to refine it. It edits the ticket with `gh`, and commits nothing.
+
+**Stop** kills the running ticket's session and puts it in Blocked.
+
+### Two things to know
+
+- **Claude runs without permission prompts** (`--dangerously-skip-permissions`) on the runner
+  machine. That is what lets it work unwatched; it's why each ticket has its own worktree and
+  branch, and why the machines should be ones you're happy for Claude to drive.
+- **The queue moves on only while Hoppr is open.** A running ticket carries on and reports to
+  GitHub with Hoppr closed, but the next one starts when Hoppr next sees the queue.

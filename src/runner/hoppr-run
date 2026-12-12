@@ -1,0 +1,25 @@
+#!/bin/bash
+# Runs Claude on one ticket, inside the ticket's tmux session. Hoppr installs
+# this on every runner machine and sets the environment: HOPPR_WS, HOPPR_WORKTREE,
+# HOPPR_REPO, HOPPR_ISSUE, HOPPR_TICKET, HOPPR_PROJECT, HOPPR_BASE,
+# HOPPR_SESSION, HOPPR_RESUME, HOPPR_PROMPT and HOPPR_LOG.
+# Hoppr's tools first; the usual install folders after what the shell has,
+# for a Mac's ssh shell, which leaves Homebrew out.
+export PATH="$HOPPR_WS/bin:$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+cd "$HOPPR_WORKTREE" || exit 1
+
+# Nobody watches a queued ticket, so Claude doesn't stop to ask permission:
+# the worktree, the branch and the machine are Hoppr's own.
+args=(-p --verbose --output-format stream-json --dangerously-skip-permissions)
+if [ "$HOPPR_RESUME" = 1 ]; then
+  args+=(--resume "$HOPPR_SESSION")
+else
+  args+=(--session-id "$HOPPR_SESSION")
+fi
+
+echo "Hoppr: $HOPPR_TICKET in $HOPPR_WORKTREE"
+claude "${args[@]}" "$(cat "$HOPPR_PROMPT")" | tee -a "$HOPPR_LOG" | hoppr-ticket show
+code=${PIPESTATUS[0]}
+# The session ends here, so its name is free the moment the ticket is
+# answered and runs again. What Claude did stays in HOPPR_LOG.
+hoppr-ticket finished "$code"

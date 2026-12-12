@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Claude's way to report on the ticket it is working on.
+
+Hoppr installs this on every runner machine and starts Claude with the ticket in
+the environment. Every report is saved to git and pushed first, then written to
+the GitHub issue, then announced in the workspace's events.log, which Hoppr
+follows to move on to the next ticket.
+
+    hoppr-ticket progress "what you are doing now" [--checks 3/5]
+    hoppr-ticket block "the question only the human can answer"
+    hoppr-ticket review [pull request url]
+
+Written for the python3 that comes with a Mac's command line tools (3.9).
+"""
+
+import datetime
+import json
+import os
+import subprocess
+import sys
+
+OPENER = "<!-- hoppr:state"
+CLOSER = "-->"
+IN_PROGRESS = "hoppr:in-progress"
+BLOCKED = "hoppr:blocked"
+IN_REVIEW = "hoppr:in-review"
+LABEL_COLORS = {IN_PROGRESS: "1d76db", BLOCKED: "d93f0b", IN_REVIEW: "5319e7"}
+
+
+def fail(message):
+    print("hoppr-ticket: " + message, file=sys.stderr)
+    sys.exit(1)
+
+
+def env(name):
+    value = os.environ.get(name, "")
+    if not value:
+        fail("this isn't a Hoppr ticket session (%s isn't set)." % name)
+    return value
+
+
+def run(args, stdin=None, check=True):
+    result = subprocess.run(args, input=stdin, capture_output=True, text=True)
+    if check and result.returncode != 0:
+        fail("%s failed: %s" % (" ".join(args[:3]), (result.stderr or result.stdout).strip()))
+    return result
+
+
+def gh(*args, stdin=None, check=True):
+    return run(["gh"] + list(args), stdin=stdin, check=check)
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_state(body):
+    start = body.rfind(OPENER)
+    if start < 0:
+        return {}
+    end = body.find(CLOSER, start + len(OPENER))
+    if end < 0:
+        return {}
+    try:
+        state = json.loads(body[start + len(OPENER):end])
+    except ValueError:
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def with_state(body, state):
+    """The body with its state block replaced, in the same form the app writes."""
+    start = body.rfind(OPENER)
+    text = body[:start] if start >= 0 and body.find(CLOSER, start) >= 0 else body
+    text = text.rstrip()
+    block = OPENER + "\n" + json.dumps(state, indent=4, ensure_ascii=False) + "\n" + CLOSER + "\n"
+    return block if not text else text + "\n\n" + block
+
+
+def save(message):
+    """Commits whatever has changed, then pushes the branch. Nothing is reported
+    that isn't on GitHub."""
+    if os.environ.get("HOPPR_NO_GIT"):
+        return
+    run(["git", "add", "-A"])
+    if run(["git", "diff", "--cached", "--quiet"], check=False).returncode != 0:
+        run(["git", "commit", "-q", "-m", message])
+    branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+    base = os.environ.get("HOPPR_BASE", "")
+    if branch in ("HEAD", base, "main", "master"):
+        fail("refusing to push %s: work only on the ticket's branch." % branch)
+    run(["git", "push", "-q", "-u", "origin", "HEAD"])
+
+
+def update(fields, add=(), remove=()):
+    """Changes only these fields of the issue's state block, on the body as it is
+    now, so nothing anyone else wrote meanwhile is lost."""
+    repo, number = env("HOPPR_REPO"), env("HOPPR_ISSUE")
+    body = json.loads(gh("issue", "view", number, "--repo", repo, "--json", "body").stdout)["body"] or ""
+    state = read_state(body)
+    for key, value in fields.items():
+        if value is None:
+            state.pop(key, None)
+        else:
+            state[key] = value
+    args = ["issue", "edit", number, "--repo", repo, "--body-file", "-"]
+    if add:
+        args += ["--add-label", ",".join(add)]
+    if remove:
+        args += ["--remove-label", ",".join(remove)]
+    if gh(*args, stdin=with_state(body, state), check=False).returncode != 0:
+        # The usual cause is a label the repo doesn't have yet.
+        for label in add:
+            gh("label", "create", label, "--repo", repo, "--color", LABEL_COLORS.get(label, "ededed"), "--force",
+               check=False)
+        gh(*args, stdin=with_state(body, state))
+
+
+def labels():
+    out = gh("issue", "view", env("HOPPR_ISSUE"), "--repo", env("HOPPR_REPO"), "--json", "labels").stdout
+    return [label["name"] for label in json.loads(out)["labels"]]
+
+
+def event(name, **extra):
+    line = {"at": now(), "event": name, "ticket": env("HOPPR_TICKET"), "project": os.environ.get("HOPPR_PROJECT", "")}
+    line.update(extra)
+    with open(os.path.join(env("HOPPR_WS"), "events.log"), "a") as log:
+        log.write(json.dumps(line) + "\n")
+
+
+def comment(text):
+    gh("issue", "comment", env("HOPPR_ISSUE"), "--repo", env("HOPPR_REPO"), "--body-file", "-", stdin=text,
+       check=False)
+
+
+def block(question, by="claude"):
+    update({"question": question, "step": None, "blockedAt": now(), "blockedBy": by},
+           add=[BLOCKED], remove=[IN_PROGRESS])
+    comment("**Waiting for you:** " + question + "\n\n<sub>Answer in Hoppr, or reply here and move the "
+            "ticket back to In Progress.</sub>")
+    event("blocked", question=question)
+
+
+def progress(args):
+    if not args:
+        fail('say what you are doing: hoppr-ticket progress "Writing the tests"')
+    fields = {"step": args[0], "updatedAt": now()}
+    if len(args) >= 3 and args[1] == "--checks" and "/" in args[2]:
+        done, total = args[2].split("/", 1)
+        fields["checksDone"], fields["checksTotal"] = int(done), int(total)
+    save("hoppr: " + args[0])
+    update(fields)
+    event("progress", step=args[0])
+    print("Reported: " + args[0])
+
+
+def review(args):
+    save("hoppr: ready for review")
+    url = args[0] if args else ""
+    if not url:
+        result = gh("pr", "view", "--json", "url", check=False)
+        if result.returncode != 0:
+            fail("there's no pull request for this branch yet. Open one with gh pr create first.")
+        url = json.loads(result.stdout)["url"]
+    update({"pr": url, "step": "Ready for review", "question": None, "reviewAt": now()},
+           add=[IN_REVIEW], remove=[IN_PROGRESS, BLOCKED])
+    event("review", pr=url)
+    print("The ticket is In Review. Stop here.")
+
+
+def finished(args):
+    """Run after Claude exits. A ticket still In Progress means Claude stopped
+    without finishing or asking: it goes to Blocked, so the queue moves on and
+    the ticket never claims to be running when nothing is."""
+    code = args[0] if args else "?"
+    try:
+        save("hoppr: work in progress when Claude stopped")
+    except SystemExit:
+        pass
+    if IN_PROGRESS in labels():
+        block("Claude stopped without finishing or asking anything (exit %s). Open the session to see why, "
+              "then answer to carry on." % code, by="hoppr")
+    event("exited", code=code)
+
+
+def show():
+    """Turns Claude's stream of events into lines a person can follow in the
+    ticket's tmux session."""
+    for raw in sys.stdin:
+        try:
+            item = json.loads(raw)
+        except ValueError:
+            print(raw, end="")
+            continue
+        kind = item.get("type")
+        if kind == "assistant":
+            for part in item.get("message", {}).get("content", []):
+                if part.get("type") == "text" and part.get("text", "").strip():
+                    print("\n" + part["text"].strip())
+                elif part.get("type") == "tool_use":
+                    data = part.get("input", {})
+                    detail = data.get("description") or data.get("command") or data.get("file_path") or \
+                        data.get("pattern") or ""
+                    print("  → %s %s" % (part.get("name", ""), str(detail).splitlines()[0][:120] if detail else ""))
+        elif kind == "result":
+            print("\n— %s after %s turns" % (item.get("subtype", "finished"), item.get("num_turns", "?")))
+        sys.stdout.flush()
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        sys.exit(1)
+    command, args = sys.argv[1], sys.argv[2:]
+    if command == "progress":
+        progress(args)
+    elif command == "block":
+        if not args or not args[0].strip():
+            fail('ask the question: hoppr-ticket block "Should deleted users keep their posts?"')
+        save("hoppr: waiting for an answer")
+        block(args[0])
+        print("The ticket is Blocked with your question. Stop here; you'll be resumed with the answer.")
+    elif command == "review":
+        review(args)
+    elif command == "finished":
+        finished(args)
+    elif command == "show":
+        show()
+    else:
+        fail("unknown command %s. Use progress, block or review." % command)
+
+
+if __name__ == "__main__":
+    main()

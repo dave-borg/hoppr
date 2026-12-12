@@ -44,10 +44,13 @@ There are no collisions because nothing is shared that two tickets could both ch
   the clone's objects, so a new ticket costs seconds, not a full clone, and two tickets in the
   same repo never share a working folder.
 - **One tmux session per ticket**, named `hoppr-<project>-<tag>-<number>`.
-- **A claim on the ticket.** Before starting, Hoppr writes the machine's name into the ticket's
-  state. A second copy of Hoppr (another laptop) sees the claim and leaves the ticket alone.
+- **A live session is the lock.** Before starting a ticket, Hoppr writes the machine and the
+  session into the ticket's state, then starts its tmux session only if no session of that
+  name is alive. A second copy of Hoppr (another laptop) asks the machine, sees it running, and
+  leaves it alone.
 
-Worktrees go once their pull request is merged or closed.
+Worktrees stay after a ticket is done, for now: clearing away merged tickets' worktrees is still
+to come.
 
 ## Checks
 
@@ -62,6 +65,7 @@ the machine. It looks for everything a ticket needs:
 | Claude Code, signed in | It does the work |
 | tmux | Sessions outlive the ssh connection, so you can open them later |
 | Workspace writable, disk space | Clones and worktrees |
+| Python 3 | Claude reports on the ticket with `hoppr-ticket`, a Python script |
 | Homebrew (Mac) | The fixes below use it |
 
 A Mac's ssh shell leaves Homebrew off the PATH, so every script Hoppr runs puts

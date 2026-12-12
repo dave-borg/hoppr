@@ -167,6 +167,10 @@ QVariantMap Backend::toVariant(const Ticket &t, int queuePosition) const {
             {"labels", labels},
             {"column", keyFor(t.column)},
             {"queuePosition", queuePosition},
+            {"running", m_running.contains(t.id)},
+            {"session", t.state.value("session").toString()},
+            {"pr", t.state.value("pr").toString()},
+            {"body", withoutState(t.body)},
             {"question", t.state.value("question").toString()},
             {"step", t.state.value("step").toString()},
             {"checksDone", t.state.value("checksDone").toInt()},
@@ -285,6 +289,7 @@ void Backend::finished() {
         emit statusChanged();
         emit projectsChanged();
         emit boardChanged();
+        emit synced();
     }
 }
 
@@ -418,6 +423,8 @@ void Backend::moveTicket(const QString &id, const QString &columnKey, const QStr
         t->closedAt = t->updatedAt;
     emit boardChanged();
     emit projectsChanged();
+    if (from == InProgress || to == InProgress)
+        emit queueChanged();
 
     auto check = [this](bool ok, const QByteArray &, const QString &error) {
         if (!ok)
@@ -748,4 +755,116 @@ void Backend::reloadProjects() {
     // Another part of the app changed the shared config (a machine removed
     // or renamed): show the projects as they are now.
     emit projectsChanged();
+}
+
+QList<Ticket> Backend::queue(int project) const {
+    QList<Ticket> list;
+    for (const Ticket *t : inColumn(project, InProgress))
+        list << *t;
+    return list;
+}
+
+QVariantMap Backend::ticket(const QString &id) const {
+    for (auto it = m_tickets.begin(); it != m_tickets.end(); ++it)
+        for (const Ticket &t : it.value())
+            if (t.id == id) {
+                QVariantMap map = toVariant(t, 0);
+                map.insert("question", t.state.value("question").toString());
+                return map;
+            }
+    return {};
+}
+
+void Backend::setRunning(const QSet<QString> &ids) {
+    if (ids == m_running)
+        return;
+    m_running = ids;
+    emit boardChanged();
+}
+
+void Backend::showError(const QString &message) {
+    qCWarning(lcBoard).noquote() << message;
+    m_error = message;
+    emit statusChanged();
+}
+
+QString Backend::answer(const QString &id, const QString &text) {
+    const QString answer = text.trimmed();
+    if (answer.isEmpty())
+        return tr("Write an answer first.");
+    Ticket *t = find(id);
+    if (!t)
+        return tr("That ticket is gone.");
+    int project = -1;
+    for (auto it = m_tickets.begin(); it != m_tickets.end(); ++it)
+        for (const Ticket &other : it.value())
+            if (other.id == id)
+                project = it.key();
+    // Top of the queue: it runs next, with the answer.
+    const QList<const Ticket *> queue = inColumn(project, InProgress);
+    const double rank = rankBetween(0, queue.isEmpty() ? 0 : rankOf(*queue.first()), false, !queue.isEmpty());
+    const Column from = t->column;
+    const QString repo = t->repo;
+    const int number = t->number;
+
+    qCInfo(lcBoard).noquote() << "answer" << id << "-" << answer.size() << "characters";
+    t->column = InProgress;
+    t->state.insert("rank", rank);
+    t->state.insert("answer", answer);
+    t->state.remove("question");
+    t->updatedAt = QDateTime::currentDateTimeUtc();
+    emit boardChanged();
+    emit projectsChanged();
+
+    auto check = [this](bool ok, const QByteArray &, const QString &error) {
+        if (!ok)
+            fail(tr("GitHub didn't take the answer: %1").arg(error));
+    };
+    ensureColumnLabels(repo);
+    m_github->comment(repo, number, tr("**Answer:** %1").arg(answer), check);
+    QStringList remove;
+    if (!labelFor(from).isEmpty() && from != InProgress)
+        remove << labelFor(from);
+    m_github->updateState(repo, number,
+                          QJsonObject{{"rank", rank}, {"answer", answer}, {"question", QJsonValue::Null}},
+                          {labelFor(InProgress)}, remove,
+                          [this, id, check](bool ok, const QByteArray &body, const QString &error) {
+                              if (ok)
+                                  if (Ticket *t = find(id)) {
+                                      t->body = QString::fromUtf8(body);
+                                      t->state = readState(t->body);
+                                  }
+                              check(ok, body, error);
+                              // The queue runs once the answer is on GitHub,
+                              // so the run reads it there.
+                              if (ok)
+                                  emit queueChanged();
+                          });
+    return {};
+}
+
+void Backend::block(const QString &id, const QString &reason) {
+    Ticket *t = find(id);
+    if (!t)
+        return;
+    qCInfo(lcBoard).noquote() << "block" << id << ":" << reason;
+    const Column from = t->column;
+    t->column = Blocked;
+    t->state.insert("question", reason);
+    t->state.remove("step");
+    emit boardChanged();
+    emit projectsChanged();
+    ensureColumnLabels(t->repo);
+    QStringList remove;
+    if (!labelFor(from).isEmpty() && from != Blocked)
+        remove << labelFor(from);
+    m_github->updateState(t->repo, t->number,
+                          QJsonObject{{"question", reason},
+                                      {"step", QJsonValue::Null},
+                                      {"blockedBy", "hoppr"},
+                                      {"blockedAt", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}},
+                          {labelFor(Blocked)}, remove, [this](bool ok, const QByteArray &, const QString &error) {
+                              if (!ok)
+                                  fail(tr("GitHub didn't take the move: %1").arg(error));
+                          });
 }

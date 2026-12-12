@@ -159,6 +159,11 @@ void GitHub::updateState(const QString &repo, int number, const QJsonObject &fie
           });
 }
 
+void GitHub::comment(const QString &repo, int number, const QString &text, Done done) {
+    write({"issue", "comment", QString::number(number), "--repo", repo, "--body-file", "-"}, text.toUtf8(),
+          std::move(done));
+}
+
 void GitHub::setClosed(const QString &repo, int number, bool closed, Done done) {
     write({"issue", closed ? "close" : "reopen", QString::number(number), "--repo", repo}, {}, std::move(done));
 }
