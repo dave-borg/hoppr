@@ -198,29 +198,55 @@ Dialog {
         Rectangle {
             Layout.fillWidth: true
             visible: root.blocked
-            implicitHeight: questionColumn.implicitHeight + 24
+            // A long question scrolls inside its box rather than pushing the
+            // answer and the buttons out of the window. With activity below,
+            // the box takes at most a little over half the room.
+            Layout.fillHeight: true
+            Layout.preferredHeight: questionColumn.implicitHeight + 24
+            Layout.maximumHeight: root.hasRun ? Math.min(Layout.preferredHeight, root.availableHeight * 0.55)
+                                              : Layout.preferredHeight
+            Layout.minimumHeight: Math.min(Layout.preferredHeight, 230)
             radius: Math.min(6, theme.radius)
             color: Qt.alpha(theme.colors.red, 0.08)
             border.width: 1
             border.color: Qt.alpha(theme.colors.red, 0.4)
             ColumnLayout {
                 id: questionColumn
-                anchors.left: parent.left
-                anchors.right: parent.right
-                anchors.top: parent.top
+                anchors.fill: parent
                 anchors.margins: 12
                 spacing: 8
-                Label {
+                ScrollView {
+                    id: questionScroll
+                    objectName: "questionScroll"
                     Layout.fillWidth: true
-                    text: root.ticket.question || qsTr("Blocked, with no question recorded.")
-                    wrapMode: Text.Wrap
-                    horizontalAlignment: Text.AlignLeft
+                    Layout.fillHeight: true
+                    Layout.preferredHeight: questionText.implicitHeight
+                    Layout.minimumHeight: 40
+                    contentWidth: availableWidth
+                    clip: true
+                    // Always shown when the question is longer than its box,
+                    // so it's clear there is more to read.
+                    ScrollBar.vertical: ScrollBar {
+                        parent: questionScroll
+                        x: questionScroll.mirrored ? 0 : questionScroll.width - width
+                        y: questionScroll.topPadding
+                        height: questionScroll.availableHeight
+                        policy: questionScroll.contentHeight > questionScroll.height ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
+                    }
+                    Label {
+                        id: questionText
+                        width: questionScroll.availableWidth - (questionScroll.contentHeight > questionScroll.height ? 12 : 0)
+                        text: root.ticket.question || qsTr("Blocked, with no question recorded.")
+                        wrapMode: Text.Wrap
+                        horizontalAlignment: Text.AlignLeft
+                    }
                 }
                 TextArea {
                     id: answerField
                     objectName: "answerField"
                     Layout.fillWidth: true
                     Layout.minimumHeight: 80
+                    Layout.maximumHeight: 160
                     placeholderText: qsTr("Your answer")
                     wrapMode: TextEdit.Wrap
                     Material.roundedScale: theme.radius
@@ -367,25 +393,25 @@ Dialog {
                 }
             }
 
-                ScrollView {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    Layout.preferredHeight: Math.min(bodyText.implicitHeight, 320)
-                    Layout.minimumHeight: 60
-                    contentWidth: availableWidth
-                    clip: true
-                    Label {
-                        id: bodyText
-                        width: parent.width
-                        text: (root.ticket.body || "").trim() !== "" ? root.ticket.body : qsTr("No description.")
-                        textFormat: (root.ticket.body || "").trim() !== "" ? Text.MarkdownText : Text.PlainText
-                        color: (root.ticket.body || "").trim() !== "" ? theme.foreground : theme.colors.muted
-                        wrapMode: Text.Wrap
-                        linkColor: theme.accent
-                        horizontalAlignment: Text.AlignLeft
-                        onLinkActivated: link => Qt.openUrlExternally(link)
-                    }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.preferredHeight: Math.min(bodyText.implicitHeight, 320)
+                Layout.minimumHeight: 60
+                contentWidth: availableWidth
+                clip: true
+                Label {
+                    id: bodyText
+                    width: parent.width
+                    text: (root.ticket.body || "").trim() !== "" ? root.ticket.body : qsTr("No description.")
+                    textFormat: (root.ticket.body || "").trim() !== "" ? Text.MarkdownText : Text.PlainText
+                    color: (root.ticket.body || "").trim() !== "" ? theme.foreground : theme.colors.muted
+                    wrapMode: Text.Wrap
+                    linkColor: theme.accent
+                    horizontalAlignment: Text.AlignLeft
+                    onLinkActivated: link => Qt.openUrlExternally(link)
                 }
+            }
         }
 
         Label {
