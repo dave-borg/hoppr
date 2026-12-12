@@ -1,5 +1,7 @@
 #include "github.h"
+#include "log.h"
 
+#include <QElapsedTimer>
 #include <QEventLoopLocker>
 #include <QProcess>
 #include <memory>
@@ -22,22 +24,35 @@ void GitHub::run(const Job &job) {
     // window closes, so a move is never lost halfway. The handlers below own
     // the locker, so it is let go when the process is deleted or disconnected.
     auto locker = std::make_shared<QEventLoopLocker>();
-    connect(process, &QProcess::errorOccurred, this, [process, locker, done = job.done, program = m_program](
-                                                         QProcess::ProcessError error) {
+    // The command as it would be typed, for the log. A body sent on stdin is
+    // logged by its size only: it is the user's text.
+    const QString command = "gh " + job.args.join(' ')
+                            + (job.input.isEmpty() ? QString() : QString(" (%1 bytes on stdin)").arg(job.input.size()));
+    QElapsedTimer timer;
+    timer.start();
+    qCInfo(lcGitHub).noquote() << "run:" << command;
+    connect(process, &QProcess::errorOccurred, this, [process, locker, done = job.done, program = m_program,
+                                                      command](QProcess::ProcessError error) {
         if (error != QProcess::FailedToStart)
             return;
+        qCWarning(lcGitHub).noquote() << "couldn't start" << program << "for:" << command << "-" << process->errorString();
         process->deleteLater();
         done(false, {}, tr("The GitHub CLI (%1) isn't installed. Install github-cli and run gh auth login.").arg(program));
     });
-    connect(process, &QProcess::finished, this, [process, locker, done = job.done](int code, QProcess::ExitStatus status) {
+    connect(process, &QProcess::finished, this, [process, locker, done = job.done, command, timer](
+                                                    int code, QProcess::ExitStatus status) {
         process->deleteLater();
         const QByteArray output = process->readAllStandardOutput();
         if (status != QProcess::NormalExit || code != 0) {
             QString error = QString::fromUtf8(process->readAllStandardError()).trimmed();
             if (error.isEmpty())
                 error = tr("gh stopped with code %1").arg(code);
+            qCWarning(lcGitHub).noquote() << "failed:" << command << "- exit" << code << "after" << timer.elapsed()
+                                          << "ms:" << error;
             done(false, output, error);
         } else {
+            qCInfo(lcGitHub).noquote() << "done:" << command << "-" << output.size() << "bytes in" << timer.elapsed()
+                                       << "ms";
             done(true, output, {});
         }
     });
@@ -76,6 +91,10 @@ void GitHub::fetchIssues(const QString &repo, Done done) {
           "number,title,state,labels,body,url,updatedAt,closedAt"},
          {},
          std::move(done)});
+}
+
+void GitHub::viewRepo(const QString &repo, Done done) {
+    run({{"repo", "view", repo, "--json", "nameWithOwner,visibility,hasIssuesEnabled"}, {}, std::move(done)});
 }
 
 void GitHub::fetchLabels(const QString &repo, Done done) {

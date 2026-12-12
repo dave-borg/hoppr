@@ -47,6 +47,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString error READ error NOTIFY statusChanged)
     Q_PROPERTY(QDateTime lastSynced READ lastSynced NOTIFY statusChanged)
     Q_PROPERTY(int pendingWrites READ pendingWrites NOTIFY statusChanged)
+    Q_PROPERTY(bool checkingRepos READ checkingRepos NOTIFY checkingReposChanged)
+    Q_PROPERTY(QString logPath READ logPath CONSTANT)
 
 public:
     // Tests pass their own config file and a fake gh.
@@ -70,11 +72,18 @@ public:
     QString error() const { return m_error; }
     QDateTime lastSynced() const { return m_lastSynced; }
     int pendingWrites() const { return m_github->pendingWrites(); }
+    bool checkingRepos() const { return m_checkingRepos; }
+    QString logPath() const;
+
+    // owner/name from anything that names a GitHub repo (an address, an ssh
+    // remote, owner/name), or nothing when it doesn't name one.
+    static QString repoName(const QString &text);
 
     // Reads every project's issues and labels from GitHub.
     Q_INVOKABLE void refresh();
     // "owner/name" per line, optionally followed by the tag to show. Answers
-    // an error to show, or nothing when the project was added.
+    // a problem with what was typed at once; otherwise checks each repo with
+    // GitHub, then emits projectAdded or projectProblem.
     Q_INVOKABLE QString addProject(const QString &name, const QString &repoLines);
     Q_INVOKABLE void removeProject(int index);
     Q_INVOKABLE void toggleRepo(const QString &repo);
@@ -99,6 +108,9 @@ signals:
     void viewChanged();
     void boardChanged();
     void statusChanged();
+    void checkingReposChanged();
+    void projectAdded();
+    void projectProblem(const QString &problem);
 
 private:
     const ProjectConfig *project() const;
@@ -129,6 +141,7 @@ private:
     QSet<QString> m_labelledRepos;
     QString m_labelFilter;
     int m_loading = 0;
+    bool m_checkingRepos = false;
     QString m_error;
     QDateTime m_lastSynced;
 };

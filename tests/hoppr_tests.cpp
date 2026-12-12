@@ -12,11 +12,13 @@
 #include <QQuickWindow>
 #include <QRegularExpression>
 #include <QTemporaryDir>
+#include <QSignalSpy>
 #include <QtTest>
 
 #include "backend.h"
 #include "config.h"
 #include "github.h"
+#include "log.h"
 #include "ticketstate.h"
 #include "theme.h"
 #include "translator.h"
@@ -178,6 +180,8 @@ struct FakeGitHub {
                                   "echo \"$*\" >> \"$dir/log\"\n"
                                   "case \"$1 $2\" in\n"
                                   "  'issue list') cat \"$dir/${4//\\//_}.json\" ;;\n"
+                                  "  'repo view') if [[ \"$3\" == *missing* ]]; then echo 'GraphQL: Could not resolve to a Repository' >&2; exit 1; fi\n"
+                                  "               echo \"{\\\"nameWithOwner\\\":\\\"$3\\\",\\\"hasIssuesEnabled\\\":true}\" ;;\n"
                                   "  'label list') echo '[{\"name\":\"v1\",\"color\":\"e0af68\"}]' ;;\n"
                                   "  'issue edit') if [[ \"$*\" == *'--body-file -'* ]]; then cat > \"$dir/body-$3\"; fi ;;\n"
                                   "esac\n";
@@ -216,6 +220,14 @@ QJsonArray sampleIssues() {
             issue(3, "Queued first", {"hoppr:in-progress"}, "<!-- hoppr:state {\"rank\": 1} -->"),
             issue(4, "Stuck", {"hoppr:blocked"}, "<!-- hoppr:state {\"question\": \"Which way?\"} -->"),
             issue(5, "Shipped", {"v1"}, {}, true)};
+}
+
+// Adds a project and waits for GitHub's answer about its repos.
+bool addProject(Backend &backend, const QString &name, const QString &repos) {
+    QSignalSpy added(&backend, &Backend::projectAdded);
+    if (!backend.addProject(name, repos).isEmpty())
+        return false;
+    return added.wait(5000);
 }
 
 QStringList titles(const QVariantList &columns, int column) {
@@ -291,6 +303,17 @@ private slots:
         QCOMPARE(Config::defaultTag("Alcove", "acme/alcove"), QString("alcove"));
     }
 
+    void repoNamesComeFromAnyAddress() {
+        QCOMPARE(Backend::repoName("acme/api"), QString("acme/api"));
+        QCOMPARE(Backend::repoName(" https://github.com/acme/api/ "), QString("acme/api"));
+        QCOMPARE(Backend::repoName("https://github.com/acme/api.git"), QString("acme/api"));
+        QCOMPARE(Backend::repoName("git@github.com:acme/api.git"), QString("acme/api"));
+        QCOMPARE(Backend::repoName("ssh://git@github.com/acme/api"), QString("acme/api"));
+        QCOMPARE(Backend::repoName("https://github.com/acme/api/issues/12"), QString("acme/api"));
+        QCOMPARE(Backend::repoName("api"), QString());
+        QCOMPARE(Backend::repoName("acme/a pi"), QString());
+    }
+
     void addingAProjectChecksItsRepos() {
         QTemporaryDir dir;
         FakeGitHub gh;
@@ -300,13 +323,25 @@ private slots:
         QVERIFY(!backend.addProject("", "acme/api").isEmpty());
         QVERIFY(!backend.addProject("Acme", "").isEmpty());
         QVERIFY(!backend.addProject("Acme", "not-a-repo").isEmpty());
-        QCOMPARE(backend.addProject("Acme", "https://github.com/acme/acme-api.git\nacme/web site\n"), QString());
+
+        // A repo GitHub can't find is reported, and nothing is saved.
+        QSignalSpy problem(&backend, &Backend::projectProblem);
+        QCOMPARE(backend.addProject("Acme", "acme/api\nacme/missing"), QString());
+        QVERIFY(backend.checkingRepos());
+        QVERIFY(problem.wait(5000));
+        QVERIFY(problem[0][0].toString().contains("acme/missing: not found"));
+        QVERIFY(!backend.checkingRepos());
+        QCOMPARE(backend.projects().size(), 0);
+
+        QVERIFY(addProject(backend, "Acme", "https://github.com/acme/acme-api.git, git@github.com:acme/web.git site\n"));
         QVERIFY(!backend.addProject("acme", "acme/api").isEmpty());
         QCOMPARE(backend.projects().size(), 1);
         const QVariantList repos = backend.repos();
         QCOMPARE(repos[0].toMap().value("repo").toString(), QString("acme/acme-api"));
         QCOMPARE(repos[0].toMap().value("tag").toString(), QString("api"));
+        QCOMPARE(repos[1].toMap().value("repo").toString(), QString("acme/web"));
         QCOMPARE(repos[1].toMap().value("tag").toString(), QString("site"));
+        QTRY_VERIFY(!backend.loading());
         // It was saved.
         Config saved(dir.path() + "/config.json");
         QVERIFY(saved.load());
@@ -320,7 +355,7 @@ private slots:
         Config config(dir.path() + "/config.json");
         GitHub github(gh.program());
         Backend backend(&config, &github);
-        QCOMPARE(backend.addProject("Acme", "acme/api"), QString());
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
         QTRY_VERIFY(!backend.loading());
         QCOMPARE(backend.error(), QString());
 
@@ -357,7 +392,7 @@ private slots:
         Config config(dir.path() + "/config.json");
         GitHub github(gh.program());
         Backend backend(&config, &github);
-        backend.addProject("Acme", "acme/api");
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
         QTRY_VERIFY(!backend.loading());
 
         // The idea goes between the two queued tickets, and shows there at once.
@@ -396,7 +431,7 @@ private slots:
         Config config(dir.path() + "/config.json");
         GitHub github(gh.program());
         Backend backend(&config, &github);
-        backend.addProject("Acme", "acme/api");
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
         QTRY_VERIFY(!backend.loading());
 
         QCOMPARE(backend.planColumns().size(), 1);  // only "not planned"
@@ -435,11 +470,32 @@ private slots:
         Config config(dir.path() + "/config.json");
         GitHub github(dir.path() + "/no-such-gh");
         Backend backend(&config, &github);
+        QSignalSpy problem(&backend, &Backend::projectProblem);
         backend.addProject("Acme", "acme/api");
+        QVERIFY(problem.wait(5000));
+        QVERIFY(problem[0][0].toString().contains("isn't installed"));
+    }
+
+    void logKeepsEveryGhCall() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        const QString previousPath = Log::path();
+        Log::install(dir.path() + "/state/hoppr.log");
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
         QTRY_VERIFY(!backend.loading());
-        QVERIFY(backend.error().contains("isn't installed"));
-        backend.dismissError();
-        QCOMPARE(backend.error(), QString());
+        QFile log(dir.path() + "/state/hoppr.log");
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        const QString text = QString::fromUtf8(log.readAll());
+        QVERIFY2(text.contains("hoppr.github: run: gh repo view acme/api"), qPrintable(text));
+        QVERIFY(text.contains("hoppr.github: done: gh issue list --repo acme/api"));
+        QVERIFY(text.contains("hoppr.board: added project Acme"));
+        QCOMPARE(backend.logPath(), dir.path() + "/state/hoppr.log");
+        if (!previousPath.isEmpty())
+            Log::install(previousPath);
     }
 
     void themeFallsBack() {
@@ -671,7 +727,18 @@ private slots:
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!dialog->property("visible").toBool());
 
+        // A bad repo keeps the dialog open and says why; a good one adds it.
+        QTest::keyClick(window, Qt::Key_N);
+        QTRY_VERIFY(dialog->property("opened").toBool());
+        for (const char c : QByteArray("Acme")) QTest::keyClick(window, c);
+        QTest::keyClick(window, Qt::Key_Return);
+        for (const char c : QByteArray("acme/missing")) QTest::keyClick(window, c);
+        QMetaObject::invokeMethod(dialog, "submit");
+        QTRY_VERIFY(dialog->property("problem").toString().contains("not found"));
+        QVERIFY(dialog->property("opened").toBool());
+        QVERIFY(backend.projects().isEmpty());
         QCOMPARE(backend.addProject("Acme", "acme/api"), QString());
+        QTRY_VERIFY(!dialog->property("visible").toBool());
         QTRY_VERIFY(!backend.loading());
         QTRY_VERIFY(item(window->contentItem(), "column-in-progress"));
         QVERIFY(item(window->contentItem(), "projectTab0"));

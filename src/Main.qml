@@ -502,11 +502,21 @@ ApplicationWindow {
         padding: 20
         property string problem: ""
         onOpened: projectName.forceActiveFocus()
-        onAboutToShow: if (problem === "") { projectName.text = ""; projectRepos.text = "" }
+        onAboutToShow: { problem = ""; projectName.text = ""; projectRepos.text = "" }
         background: Rectangle {
             color: theme.background
             border.color: Qt.alpha(theme.foreground, 0.2)
             radius: theme.radius
+        }
+        // Adding checks each repo with GitHub first, so the dialog stays open
+        // until the project is really added, and says why when it isn't.
+        function submit() {
+            problem = backend.addProject(projectName.text, projectRepos.text)
+        }
+        Connections {
+            target: backend
+            function onProjectAdded() { addProject.problem = ""; addProject.close() }
+            function onProjectProblem(problem) { addProject.problem = problem }
         }
         footer: DialogButtonBox {
             LayoutMirroring.enabled: win.rightToLeft
@@ -514,16 +524,20 @@ ApplicationWindow {
             Button {
                 text: qsTr("Cancel")
                 flat: true
+                enabled: !backend.checkingRepos
                 Material.roundedScale: theme.radius
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
             }
             Button {
                 id: addProjectButton
                 objectName: "addProjectButton"
-                text: qsTr("Add project")
+                text: backend.checkingRepos ? qsTr("Checking repos…") : qsTr("Add project")
+                enabled: !backend.checkingRepos
                 highlighted: true
                 Material.roundedScale: theme.radius
-                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+                // Not an accept role: that would close the dialog before the
+                // repos are checked.
+                onClicked: addProject.submit()
                 contentItem: Label {
                     text: addProjectButton.text
                     font: addProjectButton.font
@@ -534,12 +548,7 @@ ApplicationWindow {
             }
         }
         onRejected: problem = ""
-        // A project that can't be added keeps the dialog open with the reason.
-        onAccepted: {
-            problem = backend.addProject(projectName.text, projectRepos.text)
-            if (problem !== "")
-                open()
-        }
+        closePolicy: backend.checkingRepos ? Popup.NoAutoClose : Popup.CloseOnEscape
 
         ColumnLayout {
             implicitWidth: 460
@@ -553,6 +562,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 placeholderText: qsTr("Project name")
                 Material.roundedScale: theme.radius
+                onAccepted: projectRepos.forceActiveFocus()
             }
             Label {
                 Layout.fillWidth: true
@@ -575,6 +585,7 @@ ApplicationWindow {
             Label {
                 Layout.fillWidth: true
                 visible: addProject.problem !== ""
+                objectName: "projectProblem"
                 text: addProject.problem
                 wrapMode: Text.Wrap
                 color: theme.colors.red
@@ -702,6 +713,12 @@ ApplicationWindow {
                     }
                     Label { text: modelData.action }
                 }
+            }
+            Label {
+                Layout.topMargin: 12
+                text: qsTr("Log: %1").arg(backend.logPath)
+                font.pixelSize: 11
+                color: theme.colors.muted
             }
         }
     }

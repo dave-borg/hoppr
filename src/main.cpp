@@ -13,6 +13,7 @@
 #include "backend.h"
 #include "config.h"
 #include "github.h"
+#include "log.h"
 #include "theme.h"
 #include "translator.h"
 
@@ -25,6 +26,10 @@ int main(int argc, char *argv[]) {
     // and the launcher pick up the installed icon. The compiled-in copy covers
     // a run from build/, and needs qt6-svg's icon engine.
     app.setDesktopFileName("hoppr");
+
+    // Everything logged from here on also goes to ~/.local/state/hoppr/hoppr.log.
+    Log::install(qEnvironmentVariable("HOPPR_LOG", Log::defaultPath()));
+    qCInfo(lcBoard).noquote() << "Hoppr" << app.applicationVersion() << "starting";
     app.setWindowIcon(QIcon::fromTheme("hoppr", QIcon(":/hoppr.svg")));
 
     QQuickStyle::setStyle("Material");

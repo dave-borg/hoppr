@@ -21,6 +21,8 @@ public:
 
     void fetchIssues(const QString &repo, Done done);
     void fetchLabels(const QString &repo, Done done);
+    // Whether the login can see a repo, and its name as GitHub spells it.
+    void viewRepo(const QString &repo, Done done);
     // Labels to add and take off, and the new body when it changes (a null
     // QString leaves the body alone).
     void editIssue(const QString &repo, int number, const QStringList &add, const QStringList &remove,

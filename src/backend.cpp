@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "log.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -297,8 +298,10 @@ void Backend::refresh() {
                                                                                 const QString &error) {
                 if (ok)
                     setTickets(p, name, out);
-                else
+                else {
                     m_error = tr("Couldn't read %1: %2").arg(name, error);
+                    qCWarning(lcBoard).noquote() << m_error;
+                }
                 finished();
             });
             if (seen.contains(repo.fullName))
@@ -347,6 +350,7 @@ void Backend::setTickets(int project, const QString &repo, const QByteArray &jso
 }
 
 void Backend::fail(const QString &message) {
+    qCWarning(lcBoard).noquote() << message;
     m_error = message;
     emit statusChanged();
     refresh();
@@ -406,6 +410,7 @@ void Backend::moveTicket(const QString &id, const QString &columnKey, const QStr
     if (!labelFor(from).isEmpty() && from != to)
         remove << labelFor(from);
 
+    qCInfo(lcBoard).noquote() << "move" << id << keyFor(from) << "->" << keyFor(to);
     t->column = to;
     t->closed = to == Done;
     t->updatedAt = QDateTime::currentDateTimeUtc();
@@ -440,6 +445,8 @@ void Backend::planMove(const QString &id, const QString &fromLabel, const QStrin
     }
     if (add.isEmpty() && remove.isEmpty())
         return;
+    qCInfo(lcBoard).noquote() << "plan" << id << (fromLabel.isEmpty() ? "-" : fromLabel) << "->"
+                              << (toLabel.isEmpty() ? "-" : toLabel);
     emit boardChanged();
     m_github->editIssue(t->repo, t->number, add, remove, QString(),
                         [this](bool ok, const QByteArray &, const QString &error) {
@@ -490,7 +497,26 @@ void Backend::removePlanColumn(const QString &label) {
     emit boardChanged();
 }
 
+QString Backend::repoName(const QString &text) {
+    QString repo = text.trimmed();
+    // Every way GitHub shows a repo's address: https, ssh, git@, with or
+    // without .git, a trailing slash, or a page inside the repo.
+    repo.remove(QRegularExpression("^(https?://|ssh://)?(git@)?(www\\.)?github\\.com[:/]"));
+    const QStringList parts = repo.split('/', Qt::SkipEmptyParts);
+    if (parts.size() < 2)
+        return {};
+    QString name = parts[1];
+    if (name.endsWith(".git"))
+        name.chop(4);
+    static const QRegularExpression valid("^[A-Za-z0-9_.-]+$");
+    if (!valid.match(parts[0]).hasMatch() || !valid.match(name).hasMatch())
+        return {};
+    return parts[0] + "/" + name;
+}
+
 QString Backend::addProject(const QString &name, const QString &repoLines) {
+    if (m_checkingRepos)
+        return tr("Still checking the last repos.");
     const QString title = name.trimmed();
     if (title.isEmpty())
         return tr("Give the project a name.");
@@ -499,29 +525,66 @@ QString Backend::addProject(const QString &name, const QString &repoLines) {
             return tr("There is already a project called %1.").arg(title);
     ProjectConfig project;
     project.name = title;
-    for (QString line : repoLines.split('\n')) {
-        line = line.trimmed();
-        if (line.isEmpty())
+    // One repo per line, or several separated by commas. A word after the
+    // repo, on its line, is the tag to show on its cards.
+    for (const QString &line : repoLines.split(QRegularExpression("[\\n,]"), Qt::SkipEmptyParts)) {
+        const QStringList words = line.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+        if (words.isEmpty())
             continue;
-        // Accept a pasted GitHub address as well as owner/name.
-        line.remove(QRegularExpression("^https?://github\\.com/"));
-        if (line.endsWith(".git"))
-            line.chop(4);
-        const QStringList parts = line.split(QRegularExpression("\\s+"));
-        const QString full = parts.value(0);
-        if (full.count('/') != 1 || full.startsWith('/') || full.endsWith('/'))
-            return tr("%1 isn't a repo. Write it as owner/name.").arg(full);
-        project.repos.append({full, parts.size() > 1 ? parts[1] : Config::defaultTag(title, full)});
+        const QString full = repoName(words[0]);
+        if (full.isEmpty())
+            return tr("%1 isn't a repo. Write it as owner/name.").arg(words[0]);
+        if (std::any_of(project.repos.begin(), project.repos.end(),
+                        [&](const RepoConfig &r) { return r.fullName.compare(full, Qt::CaseInsensitive) == 0; }))
+            continue;
+        project.repos.append({full, words.size() > 1 ? words[1] : Config::defaultTag(title, full)});
     }
     if (project.repos.isEmpty())
         return tr("Add at least one repo.");
-    m_config->projects.append(project);
-    saveConfig();
-    m_current = m_config->projects.size() - 1;
-    emit projectsChanged();
-    emit currentProjectChanged();
-    emit boardChanged();
-    refresh();
+
+    // Ask GitHub about every repo before saving, so a typo or a private repo
+    // the gh login can't see is said now, not as an empty board.
+    qCInfo(lcBoard).noquote() << "adding project" << title << "- checking" << project.repos.size() << "repos";
+    m_checkingRepos = true;
+    emit checkingReposChanged();
+    auto pending = std::make_shared<int>(int(project.repos.size()));
+    auto problems = std::make_shared<QStringList>();
+    auto checked = std::make_shared<ProjectConfig>(project);
+    for (int i = 0; i < project.repos.size(); ++i) {
+        const QString repo = project.repos[i].fullName;
+        m_github->viewRepo(repo, [this, i, repo, pending, problems, checked](bool ok, const QByteArray &out,
+                                                                            const QString &error) {
+            const QJsonObject info = QJsonDocument::fromJson(out).object();
+            if (!ok) {
+                *problems << (error.contains("Could not resolve", Qt::CaseInsensitive)
+                                  ? tr("%1: not found. Check the spelling, or that your gh login can see it if it's private.").arg(repo)
+                                  : tr("%1: %2").arg(repo, error));
+            } else if (!info.value("hasIssuesEnabled").toBool(true)) {
+                *problems << tr("%1 has issues turned off on GitHub.").arg(repo);
+            } else {
+                // GitHub's spelling, so tickets match the repo they came from.
+                checked->repos[i].fullName = info.value("nameWithOwner").toString(repo);
+            }
+            if (--*pending > 0)
+                return;
+            m_checkingRepos = false;
+            emit checkingReposChanged();
+            if (!problems->isEmpty()) {
+                qCWarning(lcBoard).noquote() << "project" << checked->name << "not added:" << problems->join("; ");
+                emit projectProblem(problems->join('\n'));
+                return;
+            }
+            m_config->projects.append(*checked);
+            saveConfig();
+            qCInfo(lcBoard).noquote() << "added project" << checked->name;
+            m_current = m_config->projects.size() - 1;
+            emit projectsChanged();
+            emit currentProjectChanged();
+            emit boardChanged();
+            emit projectAdded();
+            refresh();
+        });
+    }
     return {};
 }
 
@@ -549,3 +612,5 @@ void Backend::saveConfig() {
         emit statusChanged();
     }
 }
+
+QString Backend::logPath() const { return Log::path(); }
