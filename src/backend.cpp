@@ -514,46 +514,37 @@ QString Backend::repoName(const QString &text) {
     return parts[0] + "/" + name;
 }
 
-QString Backend::addProject(const QString &name, const QString &repoLines) {
-    if (m_checkingRepos)
-        return tr("Still checking the last repos.");
-    const QString title = name.trimmed();
-    if (title.isEmpty())
-        return tr("Give the project a name.");
-    for (const ProjectConfig &p : m_config->projects)
-        if (p.name.compare(title, Qt::CaseInsensitive) == 0)
-            return tr("There is already a project called %1.").arg(title);
-    ProjectConfig project;
-    project.name = title;
+QString Backend::parseRepos(const QString &lines, const QString &project, QList<RepoConfig> *repos) {
     // One repo per line, or several separated by commas. A word after the
     // repo, on its line, is the tag to show on its cards.
-    for (const QString &line : repoLines.split(QRegularExpression("[\\n,]"), Qt::SkipEmptyParts)) {
+    for (const QString &line : lines.split(QRegularExpression("[\\n,]"), Qt::SkipEmptyParts)) {
         const QStringList words = line.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
         if (words.isEmpty())
             continue;
         const QString full = repoName(words[0]);
         if (full.isEmpty())
             return tr("%1 isn't a repo. Write it as owner/name.").arg(words[0]);
-        if (std::any_of(project.repos.begin(), project.repos.end(),
+        if (std::any_of(repos->begin(), repos->end(),
                         [&](const RepoConfig &r) { return r.fullName.compare(full, Qt::CaseInsensitive) == 0; }))
             continue;
-        project.repos.append({full, words.size() > 1 ? words[1] : Config::defaultTag(title, full)});
+        repos->append({full, words.size() > 1 ? words[1] : Config::defaultTag(project, full)});
     }
-    if (project.repos.isEmpty())
-        return tr("Add at least one repo.");
+    return {};
+}
 
+void Backend::checkRepos(const QList<RepoConfig> &repos,
+                         std::function<void(const QStringList &problems, const QList<RepoConfig> &checked)> done) {
     // Ask GitHub about every repo before saving, so a typo or a private repo
     // the gh login can't see is said now, not as an empty board.
-    qCInfo(lcBoard).noquote() << "adding project" << title << "- checking" << project.repos.size() << "repos";
     m_checkingRepos = true;
     emit checkingReposChanged();
-    auto pending = std::make_shared<int>(int(project.repos.size()));
+    auto pending = std::make_shared<int>(int(repos.size()));
     auto problems = std::make_shared<QStringList>();
-    auto checked = std::make_shared<ProjectConfig>(project);
-    for (int i = 0; i < project.repos.size(); ++i) {
-        const QString repo = project.repos[i].fullName;
-        m_github->viewRepo(repo, [this, i, repo, pending, problems, checked](bool ok, const QByteArray &out,
-                                                                            const QString &error) {
+    auto checked = std::make_shared<QList<RepoConfig>>(repos);
+    for (int i = 0; i < repos.size(); ++i) {
+        const QString repo = repos[i].fullName;
+        m_github->viewRepo(repo, [this, i, repo, pending, problems, checked, done](bool ok, const QByteArray &out,
+                                                                                  const QString &error) {
             const QJsonObject info = QJsonDocument::fromJson(out).object();
             if (!ok) {
                 *problems << (error.contains("Could not resolve", Qt::CaseInsensitive)
@@ -563,34 +554,147 @@ QString Backend::addProject(const QString &name, const QString &repoLines) {
                 *problems << tr("%1 has issues turned off on GitHub.").arg(repo);
             } else {
                 // GitHub's spelling, so tickets match the repo they came from.
-                checked->repos[i].fullName = info.value("nameWithOwner").toString(repo);
+                (*checked)[i].fullName = info.value("nameWithOwner").toString(repo);
             }
             if (--*pending > 0)
                 return;
             m_checkingRepos = false;
             emit checkingReposChanged();
-            if (!problems->isEmpty()) {
-                qCWarning(lcBoard).noquote() << "project" << checked->name << "not added:" << problems->join("; ");
-                emit projectProblem(problems->join('\n'));
-                return;
-            }
-            m_config->projects.append(*checked);
-            saveConfig();
-            qCInfo(lcBoard).noquote() << "added project" << checked->name;
-            m_current = m_config->projects.size() - 1;
-            emit projectsChanged();
-            emit currentProjectChanged();
-            emit boardChanged();
-            emit projectAdded();
-            refresh();
+            done(*problems, *checked);
         });
     }
+}
+
+QString Backend::addProject(const QString &name, const QString &repoLines) {
+    if (m_checkingRepos)
+        return tr("Still checking the last repos.");
+    const QString title = name.trimmed();
+    if (title.isEmpty())
+        return tr("Give the project a name.");
+    for (const ProjectConfig &p : m_config->projects)
+        if (p.name.compare(title, Qt::CaseInsensitive) == 0)
+            return tr("There is already a project called %1.").arg(title);
+    QList<RepoConfig> repos;
+    if (const QString problem = parseRepos(repoLines, title, &repos); !problem.isEmpty())
+        return problem;
+    if (repos.isEmpty())
+        return tr("Add at least one repo.");
+
+    qCInfo(lcBoard).noquote() << "adding project" << title << "- checking" << repos.size() << "repos";
+    checkRepos(repos, [this, title](const QStringList &problems, const QList<RepoConfig> &checked) {
+        if (!problems.isEmpty()) {
+            qCWarning(lcBoard).noquote() << "project" << title << "not added:" << problems.join("; ");
+            emit projectProblem(problems.join('\n'));
+            return;
+        }
+        ProjectConfig project;
+        project.name = title;
+        project.repos = checked;
+        m_config->projects.append(project);
+        saveConfig();
+        qCInfo(lcBoard).noquote() << "added project" << title;
+        m_current = m_config->projects.size() - 1;
+        emit projectsChanged();
+        emit currentProjectChanged();
+        emit boardChanged();
+        emit projectAdded();
+        refresh();
+    });
+    return {};
+}
+
+QString Backend::addRepos(const QString &repoLines) {
+    ProjectConfig *p = project();
+    if (!p)
+        return tr("Add a project first.");
+    if (m_checkingRepos)
+        return tr("Still checking the last repos.");
+    QList<RepoConfig> repos;
+    if (const QString problem = parseRepos(repoLines, p->name, &repos); !problem.isEmpty())
+        return problem;
+    repos.removeIf([p](const RepoConfig &r) {
+        return std::any_of(p->repos.begin(), p->repos.end(),
+                           [&](const RepoConfig &have) { return have.fullName.compare(r.fullName, Qt::CaseInsensitive) == 0; });
+    });
+    if (repos.isEmpty())
+        return tr("Those repos are already in this project.");
+
+    // The project is remembered by name, since another could be added or
+    // removed before GitHub answers.
+    const QString name = p->name;
+    qCInfo(lcBoard).noquote() << "adding" << repos.size() << "repos to" << name;
+    checkRepos(repos, [this, name](const QStringList &problems, const QList<RepoConfig> &checked) {
+        if (!problems.isEmpty()) {
+            qCWarning(lcBoard).noquote() << "repos not added to" << name << ":" << problems.join("; ");
+            emit reposProblem(problems.join('\n'));
+            return;
+        }
+        for (ProjectConfig &p : m_config->projects)
+            if (p.name == name)
+                p.repos.append(checked);
+        saveConfig();
+        qCInfo(lcBoard).noquote() << "added repos to" << name;
+        emit boardChanged();
+        emit reposAdded();
+        refresh();
+    });
+    return {};
+}
+
+void Backend::removeRepo(const QString &repo) {
+    ProjectConfig *p = project();
+    if (!p)
+        return;
+    // The issues stay on GitHub, labels and all: the board just stops
+    // showing them.
+    p->repos.removeIf([&](const RepoConfig &r) { return r.fullName == repo; });
+    m_tickets[m_current].removeIf([&](const Ticket &t) { return t.repo == repo; });
+    m_hiddenRepos[m_current].remove(repo);
+    saveConfig();
+    qCInfo(lcBoard).noquote() << "removed repo" << repo << "from" << p->name;
+    emit projectsChanged();
+    emit boardChanged();
+}
+
+QString Backend::setRepoTag(const QString &repo, const QString &tag) {
+    ProjectConfig *p = project();
+    const QString cleaned = tag.trimmed();
+    if (!p)
+        return {};
+    if (cleaned.isEmpty() || cleaned.contains(QRegularExpression("\\s")))
+        return tr("A tag is one word.");
+    for (RepoConfig &r : p->repos)
+        if (r.fullName == repo && r.tag != cleaned) {
+            r.tag = cleaned;
+            saveConfig();
+            emit boardChanged();
+        }
+    return {};
+}
+
+QString Backend::renameProject(const QString &name) {
+    ProjectConfig *p = project();
+    const QString title = name.trimmed();
+    if (!p)
+        return {};
+    if (title.isEmpty())
+        return tr("Give the project a name.");
+    if (title == p->name)
+        return {};
+    for (const ProjectConfig &other : m_config->projects)
+        if (&other != p && other.name.compare(title, Qt::CaseInsensitive) == 0)
+            return tr("There is already a project called %1.").arg(title);
+    qCInfo(lcBoard).noquote() << "renamed project" << p->name << "to" << title;
+    p->name = title;
+    saveConfig();
+    emit projectsChanged();
     return {};
 }
 
 void Backend::removeProject(int index) {
     if (index < 0 || index >= m_config->projects.size())
         return;
+    qCInfo(lcBoard).noquote() << "removed project" << m_config->projects[index].name;
     m_config->projects.removeAt(index);
     // Tickets are kept by project position, so read them again rather than
     // shuffle them.

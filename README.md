@@ -44,6 +44,7 @@ to the top of the queue.
 | 1–9 | Switch project |
 | P | Switch between Flow and Plan |
 | N | New project |
+| S | Project settings: add or remove repos, change tags, rename |
 | L | Add a label column to the plan |
 | R | Read GitHub again |
 | ? | Show the shortcuts |

@@ -20,7 +20,7 @@ ApplicationWindow {
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     readonly property bool hasProjects: backend.projects.length > 0
-    readonly property bool typing: addProject.opened || addColumn.opened
+    readonly property bool typing: addProject.opened || addColumn.opened || settings.opened
     readonly property Item cardLayer: dragLayer
     readonly property color line: Qt.alpha(theme.foreground, 0.09)
     readonly property color raised: Qt.tint(theme.background, Qt.alpha(theme.foreground, 0.03))
@@ -62,6 +62,7 @@ ApplicationWindow {
     Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: Qt.quit() }
     Shortcut { sequence: "N"; enabled: !win.typing; onActivated: addProject.open() }
     Shortcut { sequence: "R"; enabled: !win.typing; onActivated: backend.refresh() }
+    Shortcut { sequence: "S"; enabled: !win.typing && win.hasProjects; onActivated: settings.open() }
     Shortcut {
         sequence: "P"
         enabled: !win.typing && win.hasProjects
@@ -132,6 +133,10 @@ ApplicationWindow {
                             Layout.fillHeight: true
                             focusPolicy: Qt.NoFocus
                             onClicked: backend.currentProject = index
+                            onDoubleClicked: settings.open()
+                            ToolTip.visible: hovered && tab.current
+                            ToolTip.delay: 800
+                            ToolTip.text: qsTr("Double-click for project settings")
                             leftPadding: 14
                             rightPadding: 14
                             contentItem: RowLayout {
@@ -315,6 +320,20 @@ ApplicationWindow {
                         focusPolicy: Qt.NoFocus
                         Material.roundedScale: theme.radius
                         onClicked: addColumn.open()
+                    }
+                    ToolButton {
+                        objectName: "settingsButton"
+                        focusPolicy: Qt.NoFocus
+                        Accessible.name: qsTr("Project settings")
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("Project settings (S)")
+                        onClicked: settings.open()
+                        contentItem: Label {
+                            text: "⚙"
+                            font.pixelSize: 18
+                            horizontalAlignment: Text.AlignHCenter
+                            verticalAlignment: Text.AlignVCenter
+                        }
                     }
                 }
             }
@@ -673,6 +692,11 @@ ApplicationWindow {
         }
     }
 
+    ProjectSettings {
+        id: settings
+        objectName: "projectSettings"
+    }
+
     Popup {
         id: help
         objectName: "help"
@@ -696,6 +720,7 @@ ApplicationWindow {
                     { keys: "1–9", action: qsTr("Switch project") },
                     { keys: "P", action: qsTr("Switch between Flow and Plan") },
                     { keys: "N", action: qsTr("New project") },
+                    { keys: "S", action: qsTr("Project settings: repos, tags, name") },
                     { keys: "L", action: qsTr("Add a label column to the plan") },
                     { keys: "R", action: qsTr("Read GitHub again") },
                     { keys: "?", action: qsTr("Show or hide the shortcuts") },

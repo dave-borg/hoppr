@@ -86,6 +86,12 @@ public:
     // GitHub, then emits projectAdded or projectProblem.
     Q_INVOKABLE QString addProject(const QString &name, const QString &repoLines);
     Q_INVOKABLE void removeProject(int index);
+    // The current project's settings. addRepos checks the repos like
+    // addProject, then emits reposAdded or reposProblem.
+    Q_INVOKABLE QString addRepos(const QString &repoLines);
+    Q_INVOKABLE void removeRepo(const QString &repo);
+    Q_INVOKABLE QString setRepoTag(const QString &repo, const QString &tag);
+    Q_INVOKABLE QString renameProject(const QString &name);
     Q_INVOKABLE void toggleRepo(const QString &repo);
     // Moves a ticket to a Flow column, before another ticket (or to the end
     // when beforeId is empty). Only In Progress keeps an order you set: it is
@@ -111,6 +117,8 @@ signals:
     void checkingReposChanged();
     void projectAdded();
     void projectProblem(const QString &problem);
+    void reposAdded();
+    void reposProblem(const QString &problem);
 
 private:
     const ProjectConfig *project() const;
@@ -124,6 +132,9 @@ private:
     void setTickets(int project, const QString &repo, const QByteArray &json);
     void fail(const QString &message);
     void saveConfig();
+    QString parseRepos(const QString &lines, const QString &project, QList<RepoConfig> *repos);
+    void checkRepos(const QList<RepoConfig> &repos,
+                    std::function<void(const QStringList &problems, const QList<RepoConfig> &checked)> done);
     void started();
     void finished();
     // Creates Hoppr's column labels in a repo once per run, so the first move

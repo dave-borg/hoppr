@@ -348,6 +348,52 @@ private slots:
         QCOMPARE(saved.projects.size(), 1);
     }
 
+    void projectSettingsChangeTheProject() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        gh.issues("acme/web", {issue(9, "Web ticket", {"hoppr:ready"})});
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        Backend backend(&config, &github);
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
+        QTRY_VERIFY(!backend.loading());
+
+        // More repos are checked the same way, and a bad one adds none.
+        QVERIFY(!backend.addRepos("acme/api").isEmpty());
+        QVERIFY(!backend.addRepos("nonsense").isEmpty());
+        QSignalSpy problem(&backend, &Backend::reposProblem);
+        QCOMPARE(backend.addRepos("acme/web\nacme/missing"), QString());
+        QVERIFY(problem.wait(5000));
+        QCOMPARE(backend.repos().size(), 1);
+        QSignalSpy added(&backend, &Backend::reposAdded);
+        QCOMPARE(backend.addRepos("https://github.com/acme/web frontend"), QString());
+        QVERIFY(added.wait(5000));
+        QTRY_VERIFY(!backend.loading());
+        QCOMPARE(backend.repos().size(), 2);
+        QCOMPARE(backend.repos()[1].toMap().value("tag").toString(), QString("frontend"));
+        QCOMPARE(titles(backend.columns(), TicketState::Ready), QStringList({"Web ticket"}));
+
+        QVERIFY(!backend.setRepoTag("acme/web", "two words").isEmpty());
+        QCOMPARE(backend.setRepoTag("acme/web", "web"), QString());
+        QCOMPARE(backend.columns()[TicketState::Ready].toMap().value("tickets").toList()[0].toMap()
+                     .value("tag").toString(), QString("web"));
+
+        QCOMPARE(backend.renameProject("Acme Corp"), QString());
+        QVERIFY(!backend.renameProject("").isEmpty());
+        QCOMPARE(backend.projects()[0].toMap().value("name").toString(), QString("Acme Corp"));
+
+        // Taking a repo off the board takes its tickets with it.
+        backend.removeRepo("acme/web");
+        QCOMPARE(backend.repos().size(), 1);
+        QVERIFY(titles(backend.columns(), TicketState::Ready).isEmpty());
+
+        Config saved(dir.path() + "/config.json");
+        QVERIFY(saved.load());
+        QCOMPARE(saved.projects[0].name, QString("Acme Corp"));
+        QCOMPARE(saved.projects[0].repos.size(), 1);
+    }
+
     void boardReadsGitHub() {
         QTemporaryDir dir;
         FakeGitHub gh;
@@ -757,6 +803,13 @@ private slots:
         QTRY_VERIFY(item(window->contentItem(), "plan-v1"));
         QTest::keyClick(window, Qt::Key_P);
         QCOMPARE(backend.view(), QString("flow"));
+
+        // S opens the project's settings, which list its repos.
+        auto *settings = window->findChild<QObject *>("projectSettings");
+        QTest::keyClick(window, Qt::Key_S);
+        QTRY_VERIFY(settings->property("opened").toBool());
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(!settings->property("visible").toBool());
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');
