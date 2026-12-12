@@ -30,9 +30,11 @@ ticket's full state.
   **Staying current.** GitHub can't call a laptop (a webhook needs a public address), so Hoppr
   asks, every minute, focused or not. Each repo gets one conditional request for its most
   recently updated issue, sent with the etag of the last answer. When nothing changed GitHub
-  answers 304, which is free: it doesn't count against the API limit. Only a repo that did
-  change is read again in full. An event from a runner triggers the same check at once. `R`
-  reads everything. A closed issue still wearing a `hoppr:` column label (a PR merged from
+  answers 304, which is free: it doesn't count against the API limit. A repo that did change
+  is read incrementally: only the issues updated since the newest update already seen (by
+  GitHub's clock), usually one. A deleted or transferred issue never shows as updated, so a
+  repo is read in full at start, on `R`, and when it changes more than an hour after its last
+  full read. An event from a runner triggers the same check at once. A closed issue still wearing a `hoppr:` column label (a PR merged from
   In Review) has the label taken off.
 - **`src/remote.*`**: runs scripts on a machine over ssh, sharing one connection per machine;
   answers ssh's passphrase prompt from the keyring (`src/keyring.*`).

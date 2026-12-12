@@ -154,7 +154,9 @@ private:
     QVariantMap toVariant(const Ticket &ticket, int queuePosition) const;
     bool shown(const Ticket &ticket) const;
     QList<const Ticket *> inColumn(int project, TicketState::Column column) const;
-    void setTickets(int project, const QString &repo, const QByteArray &json);
+    // Replaces a repo's tickets with a full read, or, for an incremental
+    // one, adds and updates only the issues it carries.
+    void setTickets(int project, const QString &repo, const QJsonArray &issues, bool whole);
     void fail(const QString &message);
     void saveConfig();
     QString parseRepos(const QString &lines, const QString &project, QList<RepoConfig> *repos);
@@ -191,6 +193,12 @@ private:
     bool m_fullAgain = false;
     // Closed tickets whose column label Hoppr has already taken off.
     QSet<QString> m_tidied;
-    void fetchRepo(const QString &repo);
+    // When each repo was last read in full, and the newest update time seen
+    // in it: where the next incremental read starts. GitHub's own times, so
+    // the laptop's clock doesn't matter.
+    QHash<QString, QDateTime> m_readWhole;
+    QHash<QString, QDateTime> m_newest;
+    void fetchRepo(const QString &repo, bool whole);
+    void readIssues(const QString &repo, const QJsonArray &issues, bool whole);
     void tidyClosed(const QString &repo, const QJsonArray &issues);
 };

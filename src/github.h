@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
@@ -26,6 +27,10 @@ public:
     // updated, asked for conditionally. GitHub answers 304 when nothing
     // changed, and that answer is free (it doesn't count against the API
     // limit). Status is the HTTP status, or -1 when gh couldn't ask.
+    // Only the issues updated at or after a time, in fetchIssues' shape,
+    // one JSON object per line. Pull requests, which GitHub's issues API
+    // also lists, are left out.
+    void fetchIssuesSince(const QString &repo, const QDateTime &since, Done done);
     using Checked = std::function<void(int status, const QString &etag)>;
     void checkIssues(const QString &repo, const QString &etag, Checked done);
     void fetchLabels(const QString &repo, Done done);

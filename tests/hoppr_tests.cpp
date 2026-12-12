@@ -190,6 +190,7 @@ struct FakeGitHub {
                                   "               elif [ -f \"$dir/body-$3\" ]; then python3 -c 'import json,sys; print(json.dumps({\"body\": open(sys.argv[1]).read()}))' \"$dir/body-$3\"; \n"
                                   "               else python3 -c 'import json,sys; print(json.dumps({\"body\": next(i[\"body\"] for i in json.load(open(sys.argv[1])) if i[\"number\"] == int(sys.argv[2]))}))' \"$dir/${5//\\//_}.json\" \"$3\"; fi ;;\n"
                                   "  'issue comment') cat >> \"$dir/comments-$3\" ;;\n"
+                                  "  'api --paginate') cat \"$dir/since\" 2>/dev/null ;;\n"
                                   "  'api --include') tag=$(cat \"$dir/etag\" 2>/dev/null || echo e1)\n"
                                   "               if [[ \"$*\" == *\"If-None-Match: $tag \"* ]]; then echo 'HTTP/2.0 304 Not Modified'; exit 1; fi\n"
                                   "               printf 'HTTP/2.0 200 OK\\nEtag: %s\\n\\n[]\\n' \"$tag\" ;;\n"
@@ -574,17 +575,37 @@ private slots:
         QVERIFY(gh.calls().last().contains("If-None-Match: e1"));
 
         // The PR was merged: the issue closed, still labelled In Review. The
-        // next check sees it, the repo is read again, the ticket is Done
-        // Done, and the stale label comes off.
-        QJsonArray issues = sampleIssues();
-        issues.append(issue(6, "Merged", {"hoppr:in-review"}, {}, true));
-        gh.issues("acme/api", issues);
+        // next check sees it, and only what changed since the newest update
+        // already seen is read. The ticket is Done Done, the others are
+        // still there, and the stale label comes off.
+        const QString merged = QString::fromUtf8(
+            QJsonDocument(issue(6, "Merged", {"hoppr:in-review"}, {}, true)).toJson(QJsonDocument::Compact));
+        QVERIFY(write(gh.path("since"), (merged + "\n").toUtf8()));
         QVERIFY(write(gh.path("etag"), "e2"));
         backend.sync();
         QVERIFY(synced.wait(5000));
-        QCOMPARE(reads(), before + 1);
+        QCOMPARE(reads(), before);
+        const QStringList since = gh.calls().filter("api --paginate");
+        QCOMPARE(since.size(), 1);
+        QVERIFY(since[0].contains("repos/acme/api/issues?state=all&per_page=100&since=20"));
         QCOMPARE(backend.ticket("acme/api#6").value("column").toString(), QString("done"));
+        QCOMPARE(backend.ticket("acme/api#4").value("column").toString(), QString("blocked"));
         QTRY_VERIFY(gh.calls().contains("issue edit 6 --repo acme/api --remove-label hoppr:in-review"));
+
+        // A later change to a ticket already on the board replaces it rather
+        // than adding a second copy.
+        const QString reopened = QString::fromUtf8(
+            QJsonDocument(issue(6, "Merged", {"hoppr:ready"})).toJson(QJsonDocument::Compact));
+        QVERIFY(write(gh.path("since"), (reopened + "\n").toUtf8()));
+        QVERIFY(write(gh.path("etag"), "e3"));
+        backend.sync();
+        QVERIFY(synced.wait(5000));
+        QCOMPARE(backend.ticket("acme/api#6").value("column").toString(), QString("ready"));
+        int copies = 0;
+        for (const QVariant &t : backend.columns())
+            for (const QVariant &c : t.toMap().value("tickets").toList())
+                copies += c.toMap().value("id").toString() == "acme/api#6";
+        QCOMPARE(copies, 1);
 
         // A sync asked for while one runs isn't dropped: it runs after, and
         // finds the full read already brought the board up to date.
@@ -594,7 +615,7 @@ private slots:
         backend.sync();
         QTRY_COMPARE(checks(), checked + 2);
         QTRY_VERIFY(!backend.loading());
-        QCOMPARE(reads(), before + 2);
+        QCOMPARE(reads(), before + 1);
     }
 
     void stateWritesKeepWhatOthersWrote() {

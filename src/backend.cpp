@@ -339,7 +339,7 @@ void Backend::sync(bool full) {
                                   // problem shows up as the read's own error.
                                   if (full || status != 304) {
                                       *changed << repo;
-                                      fetchRepo(repo);
+                                      fetchRepo(repo, full);
                                   }
                                   if (--*left == 0 && !full)
                                       qCInfo(lcBoard).noquote()
@@ -349,28 +349,67 @@ void Backend::sync(bool full) {
     }
 }
 
-void Backend::fetchRepo(const QString &repo) {
+void Backend::fetchRepo(const QString &repo, bool whole) {
+    // A full read now and then catches what an incremental one can't see:
+    // an issue deleted or moved to another repo never shows as updated.
+    const QDateTime last = m_readWhole.value(repo);
+    if (!m_newest.contains(repo) || !last.isValid() || last.secsTo(QDateTime::currentDateTimeUtc()) > 3600)
+        whole = true;
     started();
-    m_github->fetchIssues(repo, [this, repo](bool ok, const QByteArray &out, const QString &error) {
-        if (ok) {
-            for (int p = 0; p < m_config->projects.size(); ++p)
-                for (const RepoConfig &r : m_config->projects[p].repos)
-                    if (r.fullName == repo)
-                        setTickets(p, repo, out);
-            tidyClosed(repo, QJsonDocument::fromJson(out).array());
-        } else {
-            m_error = tr("Couldn't read %1: %2").arg(repo, error);
-            qCWarning(lcBoard).noquote() << m_error;
-        }
-        finished();
-    });
-    started();
-    m_github->fetchLabels(repo, [this](bool ok, const QByteArray &out, const QString &) {
-        if (ok)
-            for (const QJsonValue &v : QJsonDocument::fromJson(out).array())
-                m_labelColors.insert(v.toObject().value("name").toString(), v.toObject().value("color").toString());
-        finished();
-    });
+    if (whole) {
+        m_readWhole.insert(repo, QDateTime::currentDateTimeUtc());
+        m_github->fetchIssues(repo, [this, repo](bool ok, const QByteArray &out, const QString &error) {
+            if (ok)
+                readIssues(repo, QJsonDocument::fromJson(out).array(), true);
+            else {
+                m_readWhole.remove(repo);
+                m_error = tr("Couldn't read %1: %2").arg(repo, error);
+                qCWarning(lcBoard).noquote() << m_error;
+            }
+            finished();
+        });
+        started();
+        m_github->fetchLabels(repo, [this](bool ok, const QByteArray &out, const QString &) {
+            if (ok)
+                for (const QJsonValue &v : QJsonDocument::fromJson(out).array())
+                    m_labelColors.insert(v.toObject().value("name").toString(),
+                                         v.toObject().value("color").toString());
+            finished();
+        });
+    } else {
+        m_github->fetchIssuesSince(repo, m_newest.value(repo),
+                                   [this, repo](bool ok, const QByteArray &out, const QString &error) {
+                                       if (ok) {
+                                           QJsonArray issues;
+                                           for (const QByteArray &line : out.split('\n'))
+                                               if (!line.trimmed().isEmpty())
+                                                   issues.append(QJsonDocument::fromJson(line).object());
+                                           readIssues(repo, issues, false);
+                                       } else {
+                                           m_error = tr("Couldn't read %1: %2").arg(repo, error);
+                                           qCWarning(lcBoard).noquote() << m_error;
+                                       }
+                                       finished();
+                                   });
+    }
+}
+
+void Backend::readIssues(const QString &repo, const QJsonArray &issues, bool whole) {
+    QDateTime newest = whole ? QDateTime() : m_newest.value(repo);
+    for (const QJsonValue &value : issues) {
+        const QDateTime at = QDateTime::fromString(value.toObject().value("updatedAt").toString(), Qt::ISODate);
+        if (at.isValid() && (!newest.isValid() || at > newest))
+            newest = at;
+    }
+    if (newest.isValid())
+        m_newest.insert(repo, newest);
+    else if (whole)
+        m_newest.insert(repo, QDateTime::currentDateTimeUtc().addSecs(-60));
+    for (int p = 0; p < m_config->projects.size(); ++p)
+        for (const RepoConfig &r : m_config->projects[p].repos)
+            if (r.fullName == repo)
+                setTickets(p, repo, issues, whole);
+    tidyClosed(repo, issues);
 }
 
 // A closed issue is Done Done whatever its labels say, but a column label
@@ -396,11 +435,16 @@ void Backend::tidyClosed(const QString &repo, const QJsonArray &issues) {
     }
 }
 
-void Backend::setTickets(int project, const QString &repo, const QByteArray &json) {
+void Backend::setTickets(int project, const QString &repo, const QJsonArray &issues, bool whole) {
     QList<Ticket> &list = m_tickets[project];
-    list.removeIf([&](const Ticket &t) { return t.repo == repo; });
-    for (const QJsonValue &value : QJsonDocument::fromJson(json).array()) {
+    if (whole)
+        list.removeIf([&](const Ticket &t) { return t.repo == repo; });
+    for (const QJsonValue &value : issues) {
         const QJsonObject issue = value.toObject();
+        if (!whole) {
+            const int number = issue.value("number").toInt();
+            list.removeIf([&](const Ticket &t) { return t.repo == repo && t.number == number; });
+        }
         Ticket t;
         t.repo = repo;
         t.number = issue.value("number").toInt();

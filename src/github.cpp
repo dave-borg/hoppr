@@ -101,6 +101,20 @@ void GitHub::fetchIssues(const QString &repo, Done done) {
          std::move(done)});
 }
 
+void GitHub::fetchIssuesSince(const QString &repo, const QDateTime &since, Done done) {
+    // The REST API is the one that filters by time; jq turns its answer
+    // into the shape gh issue list gives, so both read the same way.
+    run({{"api", "--paginate",
+          QString("repos/%1/issues?state=all&per_page=100&since=%2")
+              .arg(repo, since.toUTC().toString(Qt::ISODate)),
+          "--jq",
+          ".[] | select(.pull_request | not) | {number, title, state: (.state | ascii_upcase), "
+          "labels: [.labels[] | {name}], body: (.body // \"\"), url: .html_url, updatedAt: .updated_at, "
+          "closedAt: .closed_at}"},
+         {},
+         std::move(done)});
+}
+
 void GitHub::checkIssues(const QString &repo, const QString &etag, Checked done) {
     QStringList args{"api", "--include"};
     if (!etag.isEmpty())
