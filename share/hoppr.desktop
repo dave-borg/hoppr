@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Hoppr
+Comment=One line on what it does
+Exec=hoppr %f
+Icon=hoppr
+Terminal=false
+Categories=Utility;
+StartupWMClass=hoppr
