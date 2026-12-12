@@ -483,6 +483,50 @@ private slots:
         QVERIFY(Runners::checkScript(mini).startsWith("ws=\"$HOME/dev/hoppr\""));
     }
 
+    void mobileChecksWarnAndSayHowToFix() {
+        // iOS and Android tooling only warns: a machine without it still runs other projects.
+        auto byKey = [](const QVariantList &checks) {
+            QMap<QString, QVariantMap> out;
+            for (const QVariant &c : checks)
+                out.insert(c.toMap().value("key").toString(), c.toMap());
+            return out;
+        };
+        auto mac = byKey(Runners::readChecks(
+            "os|ok|Darwin arm64 15.2\nxcode|warn|selected\ncocoapods|warn|missing\nstudio|warn|missing\n"
+            "androidsdk|warn|cmdline-tools\njdk|ok|17.0.12 (Android Studio's)\n"));
+        QCOMPARE(mac["xcode"].value("state").toString(), QString("warn"));
+        QCOMPARE(mac["xcode"].value("fix").toString(), QString("sudo xcode-select -s /Applications/Xcode.app"));
+        QCOMPARE(mac["cocoapods"].value("fix").toString(), QString("brew install cocoapods"));
+        QCOMPARE(mac["studio"].value("fix").toString(), QString("brew install --cask android-studio"));
+        QVERIFY(mac["androidsdk"].value("detail").toString().contains("command-line tools"));
+        QVERIFY(mac["androidsdk"].value("fix").toString().isEmpty());
+        QCOMPARE(mac["jdk"].value("detail").toString(), QString("version 17.0.12 (Android Studio's)"));
+        QVERIFY(!mac.contains("simulator"));
+
+        auto setup = byKey(Runners::readChecks("os|ok|Darwin arm64\nxcode|warn|setup\n"));
+        QCOMPARE(setup["xcode"].value("fix").toString(),
+                 QString("sudo xcodebuild -license accept && sudo xcodebuild -runFirstLaunch"));
+        auto missing = byKey(Runners::readChecks("os|ok|Darwin arm64\nxcode|warn|missing\nsimulator|warn|missing\n"));
+        QVERIFY(missing["xcode"].value("detail").toString().contains("App Store"));
+        QVERIFY(missing["xcode"].value("fix").toString().isEmpty());
+        QCOMPARE(missing["simulator"].value("fix").toString(), QString("xcodebuild -downloadPlatform iOS"));
+        auto ready = byKey(Runners::readChecks("os|ok|Darwin arm64\nxcode|ok|16.2\nsimulator|ok|18.2\n"));
+        QCOMPARE(ready["xcode"].value("detail").toString(), QString("version 16.2"));
+        QCOMPARE(ready["simulator"].value("detail").toString(), QString("iOS 18.2"));
+
+        auto linux = byKey(Runners::readChecks(
+            "os|ok|Linux x86_64\nstudio|warn|missing\nandroidsdk|ok|/home/dev/Android/Sdk\njdk|warn|missing\n"));
+        QCOMPARE(linux["studio"].value("fix").toString(), QString("sudo snap install android-studio --classic"));
+        QCOMPARE(linux["androidsdk"].value("detail").toString(), QString("/home/dev/Android/Sdk"));
+        QCOMPARE(linux["jdk"].value("fix").toString(), QString("sudo apt install openjdk-17-jdk"));
+
+        const QString script = Runners::checkScript(MachineConfig());
+        for (const QString &key : {"xcode", "simulator", "cocoapods", "studio", "androidsdk", "jdk"}) {
+            QVERIFY2(script.contains("say " + key + " "), qPrintable(key));
+            QVERIFY2(!script.contains("say " + key + " fail"), qPrintable(key));
+        }
+    }
+
     void machinesAreCheckedOverSsh() {
         QTemporaryDir dir;
         // A fake ssh that answers the check script as a Mac missing Claude.
