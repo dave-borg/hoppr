@@ -8,6 +8,8 @@
 #include <QElapsedTimer>
 #include <QEventLoopLocker>
 #include <QProcess>
+#include <QRegularExpression>
+#include <QTimer>
 #include <memory>
 
 GitHub::GitHub(const QString &program, QObject *parent) : QObject(parent), m_program(program) {}
@@ -44,11 +46,12 @@ void GitHub::run(const Job &job) {
         process->deleteLater();
         done(false, {}, tr("The GitHub CLI (%1) isn't installed. Install github-cli and run gh auth login.").arg(program));
     });
-    connect(process, &QProcess::finished, this, [process, locker, done = job.done, command, timer, quiet = job.quiet](
+    connect(process, &QProcess::finished, this, [this, process, locker, job, command, timer](
                                                     int code, QProcess::ExitStatus status) {
         process->deleteLater();
         const QByteArray output = process->readAllStandardOutput();
-        if (quiet) {
+        const Done &done = job.done;
+        if (job.quiet) {
             done(status == QProcess::NormalExit && code == 0, output,
                  QString::fromUtf8(process->readAllStandardError()).trimmed());
         } else if (status != QProcess::NormalExit || code != 0) {
@@ -57,6 +60,17 @@ void GitHub::run(const Job &job) {
                 error = tr("gh stopped with code %1").arg(code);
             qCWarning(lcGitHub).noquote() << "failed:" << command << "- exit" << code << "after" << timer.elapsed()
                                           << "ms:" << error;
+            if (shouldRetry(job, error)) {
+                // Sent again after a wait, as the same job: a write keeps its
+                // place at the head of the queue, and the locker keeps the
+                // app alive for it meanwhile.
+                const int delay = m_retryDelays.at(job.attempt);
+                qCInfo(lcGitHub).noquote() << "retrying in" << delay << "ms:" << command;
+                Job again = job;
+                ++again.attempt;
+                QTimer::singleShot(delay, this, [this, again, locker] { run(again); });
+                return;
+            }
             done(false, output, error);
         } else {
             qCInfo(lcGitHub).noquote() << "done:" << command << "-" << output.size() << "bytes in" << timer.elapsed()
@@ -71,8 +85,34 @@ void GitHub::run(const Job &job) {
     process->closeWriteChannel();
 }
 
-void GitHub::write(const QStringList &args, const QByteArray &input, Done done) {
-    m_writes.enqueue({args, input, std::move(done)});
+GitHub::Failure GitHub::classify(const QString &error) {
+    const QString e = error.toLower();
+    // Go's net/http words these, and gh passes them on. The connection never
+    // got as far as carrying the request.
+    static const QRegularExpression notSent(
+        "tls handshake timeout|no such host|connection refused|network is unreachable|no route to host"
+        "|temporary failure in name resolution|dial tcp");
+    if (notSent.match(e).hasMatch())
+        return Failure::NotSent;
+    static const QRegularExpression transient(
+        "i/o timeout|timeout awaiting response headers|client\\.timeout exceeded|connection reset|broken pipe"
+        "|connection timed out|\\beof\\b|stream error|http 5\\d\\d");
+    if (transient.match(e).hasMatch())
+        return Failure::Transient;
+    return Failure::Permanent;
+}
+
+bool GitHub::shouldRetry(const Job &job, const QString &error) const {
+    if (job.retry == Retry::Never || job.attempt >= m_retryDelays.size())
+        return false;
+    const Failure failure = classify(error);
+    return failure == Failure::NotSent || (failure == Failure::Transient && job.retry == Retry::IfTransient);
+}
+
+void GitHub::write(const QStringList &args, const QByteArray &input, Done done, Retry retry) {
+    Job job{args, input, std::move(done)};
+    job.retry = retry;
+    m_writes.enqueue(job);
     emit pendingWritesChanged();
     if (!m_writing)
         nextWrite();
@@ -139,6 +179,8 @@ void GitHub::checkIssues(const QString &repo, const QString &etag, Checked done)
                 done(status, tag);
             }};
     job.quiet = true;
+    // A failed check is followed by a read anyway, and the read retries.
+    job.retry = Retry::Never;
     run(job);
 }
 
@@ -169,7 +211,9 @@ void GitHub::editIssue(const QString &repo, int number, const QStringList &add, 
         done(true, {}, {});
         return;
     }
-    write(args, input, std::move(done));
+    // A body was written from what Hoppr read earlier: sent twice, the second
+    // could overwrite what someone wrote in between.
+    write(args, input, std::move(done), body.isNull() ? Retry::IfTransient : Retry::IfNotSent);
 }
 
 void GitHub::updateState(const QString &repo, int number, const QJsonObject &fields, const QStringList &add,
@@ -198,15 +242,20 @@ void GitHub::updateState(const QString &repo, int number, const QJsonObject &fie
               if (!remove.isEmpty())
                   args << "--remove-label" << remove.join(',');
               args << "--body-file" << "-";
-              m_writes.prepend({args, body.toUtf8(), [done, body](bool ok, const QByteArray &out, const QString &error) {
-                                    done(ok, ok ? body.toUtf8() : out, error);
-                                }});
+              Job edit{args, body.toUtf8(), [done, body](bool ok, const QByteArray &out, const QString &error) {
+                           done(ok, ok ? body.toUtf8() : out, error);
+                       }};
+              // The body comes from the read just before: a second send after
+              // it may have landed could undo a write made in between.
+              edit.retry = Retry::IfNotSent;
+              m_writes.prepend(edit);
           });
 }
 
 void GitHub::comment(const QString &repo, int number, const QString &text, Done done) {
+    // A comment sent twice shows twice.
     write({"issue", "comment", QString::number(number), "--repo", repo, "--body-file", "-"}, text.toUtf8(),
-          std::move(done));
+          std::move(done), Retry::IfNotSent);
 }
 
 void GitHub::setClosed(const QString &repo, int number, bool closed, Done done) {
