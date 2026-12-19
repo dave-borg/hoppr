@@ -56,10 +56,28 @@ public:
 
     int pendingWrites() const { return m_writes.size() + (m_writing ? 1 : 0); }
 
+    // What a failed gh call's error says about the request. NotSent: the
+    // connection never got as far as sending it (a TLS handshake timeout, no
+    // DNS, refused), so sending again can't do anything twice. Transient: the
+    // network or GitHub failed partway (a reset, a timeout waiting for the
+    // answer, a 5xx), so the request may have landed. Permanent: anything
+    // else, such as a missing login, no access or a bad request, which
+    // asking again won't change.
+    enum class Failure { NotSent, Transient, Permanent };
+    static Failure classify(const QString &error);
+    // The waits before each retry, in milliseconds: two retries, after 2s
+    // and 8s, unless a test asks for shorter ones.
+    void setRetryDelays(const QList<int> &delays) { m_retryDelays = delays; }
+
 signals:
     void pendingWritesChanged();
 
 private:
+    // When a failed call is sent again. Reads, and writes that land the same
+    // however often they're made, retry any network failure. A write that
+    // would do something twice (a comment, a body written from a read that
+    // may since be stale) retries only when it was never sent.
+    enum class Retry { Never, IfNotSent, IfTransient };
     struct Job {
         QStringList args;
         QByteArray input;
@@ -67,12 +85,16 @@ private:
         // Not logged: a change check runs every minute and mostly says
         // nothing changed; Backend logs one line for the round instead.
         bool quiet = false;
+        Retry retry = Retry::IfTransient;
+        int attempt = 0;
     };
     void run(const Job &job);
-    void write(const QStringList &args, const QByteArray &input, Done done);
+    bool shouldRetry(const Job &job, const QString &error) const;
+    void write(const QStringList &args, const QByteArray &input, Done done, Retry retry = Retry::IfTransient);
     void nextWrite();
 
     QString m_program;
+    QList<int> m_retryDelays{2000, 8000};
     QQueue<Job> m_writes;
     bool m_writing = false;
 };

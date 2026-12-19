@@ -182,9 +182,13 @@ private:
     int m_loading = 0;
     bool m_checkingRepos = false;
     QString m_error;
+    // The repo whose failed read m_error tells of, if that is what it tells
+    // of: the next good read of the repo takes the message away again.
+    QString m_errorRepo;
     QDateTime m_lastSynced;
     // GitHub's etag for each repo's most recently updated issue, from the
-    // last change check.
+    // last change check whose read went through. Kept only once the read
+    // succeeds, so a failed read is tried again at the next check.
     QHash<QString, QString> m_etags;
     QTimer *m_poll = nullptr;
     // A sync asked for while one was running runs straight after it, so an
@@ -198,7 +202,9 @@ private:
     // the laptop's clock doesn't matter.
     QHash<QString, QDateTime> m_readWhole;
     QHash<QString, QDateTime> m_newest;
-    void fetchRepo(const QString &repo, bool whole);
+    void fetchRepo(const QString &repo, bool whole, const QString &etag);
+    void readFailed(const QString &repo, const QString &error);
+    void readWorked(const QString &repo, const QString &etag);
     void readIssues(const QString &repo, const QJsonArray &issues, bool whole);
     void tidyClosed(const QString &repo, const QJsonArray &issues);
 };

@@ -182,6 +182,11 @@ struct FakeGitHub {
         const QByteArray script = "#!/bin/bash\n"
                                   "dir='" + dir.path().toUtf8() + "'\n"
                                   "echo \"$*\" >> \"$dir/log\"\n"
+                                  // failNext: fail this command a number of times, as gh would.
+                                  "f=\"$dir/fail-$1-$2\"\n"
+                                  "if [ -f \"$f\" ]; then n=$(sed -n 1p \"$f\"); msg=$(sed -n 2p \"$f\")\n"
+                                  "  if [ \"$n\" -gt 0 ]; then printf '%s\\n%s\\n' $((n-1)) \"$msg\" > \"$f\"; echo \"$msg\" >&2; exit 1; fi\n"
+                                  "fi\n"
                                   "case \"$1 $2\" in\n"
                                   "  'issue list') cat \"$dir/${4//\\//_}.json\" ;;\n"
                                   "  'repo view') if [[ \"$3\" == *missing* ]]; then echo 'GraphQL: Could not resolve to a Repository' >&2; exit 1; fi\n"
@@ -199,6 +204,11 @@ struct FakeGitHub {
                                   "esac\n";
         write(program(), script);
         QFile::setPermissions(program(), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    }
+    // The next calls of a command ("issue list", "api --paginate") fail with
+    // this error on stderr, as many times as asked.
+    void failNext(const QString &command, int times, const QString &error) {
+        write(path("fail-" + QString(command).replace(' ', '-')), QString("%1\n%2\n").arg(times).arg(error).toUtf8());
     }
     void issues(const QString &repo, const QJsonArray &list) {
         write(path(QString(repo).replace('/', '_') + ".json"), QJsonDocument(list).toJson());
@@ -660,6 +670,108 @@ private slots:
         QTRY_COMPARE(checks(), checked + 2);
         QTRY_VERIFY(!backend.loading());
         QCOMPARE(reads(), before + 1);
+    }
+
+    void networkFailuresAreSortedByWhetherTheyWereSent() {
+        using F = GitHub::Failure;
+        const QString api = "Get \"https://api.github.com/repos/acme/api/issues?state=all\": ";
+        QCOMPARE(GitHub::classify(api + "net/http: TLS handshake timeout"), F::NotSent);
+        QCOMPARE(GitHub::classify(api + "dial tcp: lookup api.github.com: no such host"), F::NotSent);
+        QCOMPARE(GitHub::classify(api + "dial tcp 140.82.112.6:443: i/o timeout"), F::NotSent);
+        QCOMPARE(GitHub::classify(api + "dial tcp 140.82.112.6:443: connect: connection refused"), F::NotSent);
+        QCOMPARE(GitHub::classify(api + "read tcp 10.0.0.2:5000->140.82.112.6:443: read: connection reset by peer"),
+                 F::Transient);
+        QCOMPARE(GitHub::classify(api + "net/http: timeout awaiting response headers"), F::Transient);
+        QCOMPARE(GitHub::classify(api + "unexpected EOF"), F::Transient);
+        QCOMPARE(GitHub::classify("HTTP 502: Bad Gateway (https://api.github.com/graphql)"), F::Transient);
+        QCOMPARE(GitHub::classify("HTTP 401: Bad credentials (https://api.github.com/user)"), F::Permanent);
+        QCOMPARE(GitHub::classify("GraphQL: Could not resolve to a Repository with the name 'acme/missing'."),
+                 F::Permanent);
+        QCOMPARE(GitHub::classify("To get started with GitHub CLI, please run:  gh auth login"), F::Permanent);
+    }
+
+    void readsRetryANetworkBlip() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        gh.failNext("issue list", 1, "Get \"https://api.github.com/graphql\": net/http: TLS handshake timeout");
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        github.setRetryDelays({10, 10});
+        Backend backend(&config, &github);
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
+        QTRY_VERIFY(!backend.loading());
+        QCOMPARE(gh.calls().filter("issue list").size(), 2);
+        QCOMPARE(backend.ticket("acme/api#3").value("title").toString(), QString("Queued first"));
+        QCOMPARE(backend.error(), QString());
+    }
+
+    void writesRetryOnlyWhatCantLandTwice() {
+        FakeGitHub gh;
+        GitHub github(gh.program());
+        github.setRetryDelays({10, 10});
+        const auto send = [&](auto call) {
+            bool finished = false, worked = false;
+            call([&](bool ok, const QByteArray &, const QString &) { finished = true; worked = ok; });
+            return QTest::qWaitFor([&] { return finished; }, 5000) && worked;
+        };
+        const auto comments = [&] { return gh.calls().filter("issue comment").size(); };
+
+        // Never sent: sent again, and lands once.
+        gh.failNext("issue comment", 1, "Post \"https://api.github.com/graphql\": net/http: TLS handshake timeout");
+        QVERIFY(send([&](GitHub::Done d) { github.comment("acme/api", 1, "Hi", d); }));
+        QCOMPARE(comments(), 2);
+
+        // Reset after sending: GitHub may have it, so a comment isn't sent twice.
+        gh.failNext("issue comment", 1, "Post \"https://api.github.com/graphql\": read: connection reset by peer");
+        QVERIFY(!send([&](GitHub::Done d) { github.comment("acme/api", 1, "Hi", d); }));
+        QCOMPARE(comments(), 3);
+
+        // Labels land the same however often they're sent.
+        gh.failNext("issue edit", 1, "HTTP 502: Bad Gateway (https://api.github.com/graphql)");
+        QVERIFY(send([&](GitHub::Done d) { github.editIssue("acme/api", 1, {"v1"}, {}, QString(), d); }));
+        QCOMPARE(gh.calls().filter("issue edit").size(), 2);
+
+        // A missing login isn't a blip: asked once.
+        gh.failNext("issue close", 1, "HTTP 401: Bad credentials (https://api.github.com/graphql)");
+        QVERIFY(!send([&](GitHub::Done d) { github.setClosed("acme/api", 1, true, d); }));
+        QCOMPARE(gh.calls().filter("issue close").size(), 1);
+
+        // Two retries, then the failure is the caller's.
+        gh.failNext("label list", 5, "dial tcp: lookup api.github.com: no such host");
+        QVERIFY(!send([&](GitHub::Done d) { github.fetchLabels("acme/api", d); }));
+        QCOMPARE(gh.calls().filter("label list").size(), 3);
+    }
+
+    void aFailedReadIsReadAgainAndItsMessageGoes() {
+        QTemporaryDir dir;
+        FakeGitHub gh;
+        gh.issues("acme/api", sampleIssues());
+        Config config(dir.path() + "/config.json");
+        GitHub github(gh.program());
+        github.setRetryDelays({10, 10});
+        Backend backend(&config, &github);
+        QVERIFY(addProject(backend, "Acme", "acme/api"));
+        QTRY_VERIFY(!backend.loading());
+        QSignalSpy synced(&backend, &Backend::synced);
+
+        // A ticket changes, and reading it fails past every retry.
+        const QString merged = QString::fromUtf8(
+            QJsonDocument(issue(6, "Merged", {}, {}, true)).toJson(QJsonDocument::Compact));
+        QVERIFY(write(gh.path("since"), (merged + "\n").toUtf8()));
+        QVERIFY(write(gh.path("etag"), "e2"));
+        gh.failNext("api --paginate", 3, "Get \"https://api.github.com/repos/acme/api/issues\": i/o timeout");
+        backend.sync();
+        QVERIFY(synced.wait(5000));
+        QVERIFY(backend.error().startsWith("Couldn't read acme/api"));
+        QVERIFY(backend.ticket("acme/api#6").isEmpty());
+
+        // The next check still sees the change, as nothing read it yet. The
+        // read works, the ticket arrives and the message goes by itself.
+        backend.sync();
+        QVERIFY(synced.wait(5000));
+        QCOMPARE(backend.ticket("acme/api#6").value("column").toString(), QString("done"));
+        QCOMPARE(backend.error(), QString());
     }
 
     void stateWritesKeepWhatOthersWrote() {

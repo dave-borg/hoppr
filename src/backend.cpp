@@ -333,13 +333,13 @@ void Backend::sync(bool full) {
         // starting point for the next round's checks.
         m_github->checkIssues(repo, full ? QString() : m_etags.value(repo),
                               [this, repo, full, changed, left](int status, const QString &etag) {
-                                  if (status == 200 && !etag.isEmpty())
-                                      m_etags.insert(repo, etag);
                                   // When the check itself fails, read the repo anyway, so a real
-                                  // problem shows up as the read's own error.
+                                  // problem shows up as the read's own error. The new etag is
+                                  // kept only once that read works: kept before, a failed read
+                                  // would leave the next check saying nothing changed.
                                   if (full || status != 304) {
                                       *changed << repo;
-                                      fetchRepo(repo, full);
+                                      fetchRepo(repo, full, status == 200 ? etag : QString());
                                   }
                                   if (--*left == 0 && !full)
                                       qCInfo(lcBoard).noquote()
@@ -349,7 +349,24 @@ void Backend::sync(bool full) {
     }
 }
 
-void Backend::fetchRepo(const QString &repo, bool whole) {
+void Backend::readFailed(const QString &repo, const QString &error) {
+    m_error = tr("Couldn't read %1: %2").arg(repo, error);
+    m_errorRepo = repo;
+    qCWarning(lcBoard).noquote() << m_error;
+}
+
+void Backend::readWorked(const QString &repo, const QString &etag) {
+    if (!etag.isEmpty())
+        m_etags.insert(repo, etag);
+    // The read that failed works again: its message is out of date.
+    if (!m_errorRepo.isEmpty() && m_errorRepo == repo) {
+        m_error.clear();
+        m_errorRepo.clear();
+        emit statusChanged();
+    }
+}
+
+void Backend::fetchRepo(const QString &repo, bool whole, const QString &etag) {
     // A full read now and then catches what an incremental one can't see:
     // an issue deleted or moved to another repo never shows as updated.
     const QDateTime last = m_readWhole.value(repo);
@@ -358,13 +375,13 @@ void Backend::fetchRepo(const QString &repo, bool whole) {
     started();
     if (whole) {
         m_readWhole.insert(repo, QDateTime::currentDateTimeUtc());
-        m_github->fetchIssues(repo, [this, repo](bool ok, const QByteArray &out, const QString &error) {
-            if (ok)
+        m_github->fetchIssues(repo, [this, repo, etag](bool ok, const QByteArray &out, const QString &error) {
+            if (ok) {
+                readWorked(repo, etag);
                 readIssues(repo, QJsonDocument::fromJson(out).array(), true);
-            else {
+            } else {
                 m_readWhole.remove(repo);
-                m_error = tr("Couldn't read %1: %2").arg(repo, error);
-                qCWarning(lcBoard).noquote() << m_error;
+                readFailed(repo, error);
             }
             finished();
         });
@@ -378,16 +395,16 @@ void Backend::fetchRepo(const QString &repo, bool whole) {
         });
     } else {
         m_github->fetchIssuesSince(repo, m_newest.value(repo),
-                                   [this, repo](bool ok, const QByteArray &out, const QString &error) {
+                                   [this, repo, etag](bool ok, const QByteArray &out, const QString &error) {
                                        if (ok) {
+                                           readWorked(repo, etag);
                                            QJsonArray issues;
                                            for (const QByteArray &line : out.split('\n'))
                                                if (!line.trimmed().isEmpty())
                                                    issues.append(QJsonDocument::fromJson(line).object());
                                            readIssues(repo, issues, false);
                                        } else {
-                                           m_error = tr("Couldn't read %1: %2").arg(repo, error);
-                                           qCWarning(lcBoard).noquote() << m_error;
+                                           readFailed(repo, error);
                                        }
                                        finished();
                                    });
@@ -473,12 +490,14 @@ void Backend::setTickets(int project, const QString &repo, const QJsonArray &iss
 void Backend::fail(const QString &message) {
     qCWarning(lcBoard).noquote() << message;
     m_error = message;
+    m_errorRepo.clear();
     emit statusChanged();
     refresh();
 }
 
 void Backend::dismissError() {
     m_error.clear();
+    m_errorRepo.clear();
     emit statusChanged();
 }
 
@@ -850,6 +869,7 @@ void Backend::saveConfig() {
     QString error;
     if (!m_config->save(&error)) {
         m_error = tr("Couldn't save settings: %1").arg(error);
+        m_errorRepo.clear();
         emit statusChanged();
     }
 }
@@ -900,6 +920,7 @@ void Backend::setRunning(const QSet<QString> &ids) {
 void Backend::showError(const QString &message) {
     qCWarning(lcBoard).noquote() << message;
     m_error = message;
+    m_errorRepo.clear();
     emit statusChanged();
 }
 
